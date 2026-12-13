@@ -1,6 +1,7 @@
 import base64
 import json
 import threading
+import time
 import zlib
 
 import ui.settings as _ui_settings
@@ -24,7 +25,7 @@ __id__ = "ExteraWall"
 __name__ = "ExteraWall"
 __description__ = "[EN]: Message wall in your profile, just like good old Telegram. Open the Wall tab in any profile; authorize in plugin settings to post and react.\n\n[RU]: Стена сообщений в профиле, как в старом добром Telegram. Откройте вкладку «Стена» в любом профиле; для отправки записей и реакций авторизуйтесь в настройках плагина."
 __author__ = "@ExteraWall"
-__version__ = "1.0.0"
+__version__ = "1.0.2"
 __min_version__ = "12.10.6"
 __icon__ = "MaxExteraPluginsStickers/37"
 
@@ -176,6 +177,18 @@ class _DexLoader:
         if "setCooldownMode" in self._methods:
             self._methods["setCooldownMode"].invoke(None, mode)
 
+    def set_antispam_mode(self, mode: str):
+        if not self.loaded:
+            self.load()
+        if "setAntispamMode" in self._methods:
+            self._methods["setAntispamMode"].invoke(None, mode)
+
+    def set_analytics_enabled(self, enabled: bool):
+        if not self.loaded:
+            self.load()
+        if "setAnalyticsEnabled" in self._methods:
+            self._methods["setAnalyticsEnabled"].invoke(None, bool(enabled))
+
     def reset_cooldown(self):
         if not self.loaded:
             self.load()
@@ -255,6 +268,7 @@ class ExteraWall(BasePlugin):
     def __init__(self):
         super().__init__()
         self._dex = _DexLoader()
+        self._local_setting_ts = {}
 
     def on_plugin_load(self):
         try:
@@ -274,20 +288,25 @@ class ExteraWall(BasePlugin):
                 data = json.loads(raw)
                 if not data.get("ok"):
                     return
+                now_m = time.monotonic()
                 wp = str(data.get("write_policy") or "all")
                 if wp == "contacts":
                     wp = "whitelist"
                 wp_map = {"all": 0, "whitelist": 1, "nobody": 2}
-                if wp in wp_map:
+                if wp in wp_map and (now_m - self._local_setting_ts.get("write_policy", 0.0)) > 5.0:
                     self.set_setting("write_policy", wp_map[wp])
                 cd_mode = str(data.get("cooldown_mode") or "off")
                 cd_map = {"off": 0, "wall": 1, "per_user": 2}
-                if cd_mode in cd_map:
+                if cd_mode in cd_map and (now_m - self._local_setting_ts.get("cooldown_mode", 0.0)) > 5.0:
                     self.set_setting("cooldown_mode", cd_map[cd_mode])
-                if "whitelist_cooldown" in data:
+                if "whitelist_cooldown" in data and (now_m - self._local_setting_ts.get("whitelist_cooldown", 0.0)) > 5.0:
                     self.set_setting("whitelist_cooldown", bool(data["whitelist_cooldown"]))
-                if "allow_anonymous" in data:
+                if "allow_anonymous" in data and (now_m - self._local_setting_ts.get("allow_anonymous", 0.0)) > 5.0:
                     self.set_setting("allow_anonymous", bool(data["allow_anonymous"]))
+                as_mode = str(data.get("antispam_mode") or "off")
+                as_map = {"off": 0, "delete_all": 1, "keep_first": 2}
+                if as_mode in as_map and (now_m - self._local_setting_ts.get("antispam_mode", 0.0)) > 5.0:
+                    self.set_setting("antispam_mode", as_map[as_mode])
             except Exception as e:
                 self.log(f"ExteraWall settings sync error: {e}")
 
@@ -366,9 +385,29 @@ class ExteraWall(BasePlugin):
             idx = int(new_index) if new_index is not None else 0
             if idx < 0 or idx >= len(modes):
                 idx = 0
+            self._local_setting_ts["cooldown_mode"] = time.monotonic()
+            self.set_setting("cooldown_mode", idx)
             self._dex.set_cooldown_mode(modes[idx])
         except Exception as e:
             self.log(f"ExteraWall set_cooldown_mode error: {e}")
+
+    def _on_antispam_mode_change(self, new_index):
+        try:
+            modes = ("off", "delete_all", "keep_first")
+            idx = int(new_index) if new_index is not None else 0
+            if idx < 0 or idx >= len(modes):
+                idx = 0
+            self._local_setting_ts["antispam_mode"] = time.monotonic()
+            self.set_setting("antispam_mode", idx)
+            self._dex.set_antispam_mode(modes[idx])
+        except Exception as e:
+            self.log(f"ExteraWall set_antispam_mode error: {e}")
+
+    def _on_analytics_change(self, enabled):
+        try:
+            self._dex.set_analytics_enabled(bool(enabled))
+        except Exception as e:
+            self.log(f"ExteraWall set_analytics_enabled error: {e}")
 
     def _on_reset_cd_click(self, _view):
         try:
@@ -669,8 +708,28 @@ class ExteraWall(BasePlugin):
                     link_alias="filters",
                     create_sub_fragment=lambda: self._filters_page(),
                 ),
+                self._row(
+                    Selector,
+                    key="antispam_mode",
+                    text="Антиспам (дубли)" if ru else "Anti-spam (duplicates)",
+                    default=0,
+                    items=["Выкл", "Удалять все подряд", "Оставлять только первое"] if ru else ["Off", "Delete all", "Keep first only"],
+                    icon="msg_delete",
+                    link_alias="antispam_mode",
+                    on_change=self._on_antispam_mode_change,
+                ),
                 self._row(Divider),
                 self._row(Header, text="Управление" if ru else "Management"),
+                self._row(
+                    Switch,
+                    key="analytics_enabled",
+                    text="Сбор аналитики (крашлоги)" if ru else "Crash analytics",
+                    subtext="Отправлять отчёты об ошибках при запуске" if ru else "Send crash reports on startup to help fix bugs",
+                    default=True,
+                    icon="msg_log",
+                    link_alias="analytics",
+                    on_change=self._on_analytics_change,
+                ),
                 self._row(
                     Text,
                     text="Очистить мою стену" if ru else "Clear my wall",

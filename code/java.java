@@ -147,8 +147,8 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 public class Main {
-    public static final int VERSION_CODE = 1;
-    public static final String PLUGIN_VERSION = "1.0.0";
+    public static final int VERSION_CODE = 3;
+    public static final String PLUGIN_VERSION = "1.0.2";
     public static final int WALL_API_VERSION = 1;
     public static final int WALL_MAX_POST_LEN = 1024;
     private static final String CRASH_FILE_NAME = "exterawall_pending_crash.json";
@@ -157,7 +157,10 @@ public class Main {
     private static volatile boolean crashUploadStarted = false;
     private static final long ANON_AUTHOR_ID = 888000888L;
     private static final String TAG = "ExteraWall";
-    private static final String SERVER_URL = "https://exterawall-yaksflash.waw0.amvera.tech";
+    private static final String DEFAULT_SERVER_URL = "https://exterawall.duckdns.org";
+    private static final String SERVER_CONFIG_URL = "https://raw.githubusercontent.com/MaxExteraPlugins/ExteraWall/main/server.json";
+    private static volatile String SERVER_URL = DEFAULT_SERVER_URL;
+    private static volatile long lastServerConfigFetchMs = 0L;
     public static final int TAB_ID = 1099;
     private static final int PAGE_SIZE = 18;
 
@@ -177,6 +180,8 @@ public class Main {
     private static final List<XC_MethodHook.Unhook> hooks = new ArrayList<>();
     private static final WeakHashMap<SharedMediaLayout, WallLayout> layouts = new WeakHashMap<>();
     private static final WeakHashMap<SharedMediaLayout, Boolean> initialSelected = new WeakHashMap<>();
+    private static volatile WeakReference<org.telegram.ui.ActionBar.ActionBarPopupWindow> activePostActionsPopup;
+    private static volatile WeakReference<org.telegram.ui.Components.ReactionsContainerLayout> activePostActionsRcl;
     private static final WeakHashMap<MessageObject, Boolean> wallMessages = new WeakHashMap<>();
     private static final WeakHashMap<MessageObject, Long> wallMessageOwners = new WeakHashMap<>();
     private static final WeakHashMap<MessageObject, Boolean> anonymousWallMessages = new WeakHashMap<>();
@@ -238,11 +243,74 @@ public class Main {
 
     public static void load() {
         unload();
+        loadCachedServerUrl();
+        refreshServerUrlFromGithub(false);
         initMessageReflection();
         if (isRulesAccepted()) {
             installRuntimeHooksIfNeeded();
         }
         scheduleStartupRulesCheck(0);
+    }
+
+    private static void loadCachedServerUrl() {
+        try {
+            Context ctx = ApplicationLoader.applicationContext;
+            if (ctx == null) return;
+            String saved = ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                    .getString("exterawall_server_url", "");
+            if (saved != null) {
+                saved = saved.trim();
+                while (saved.endsWith("/")) saved = saved.substring(0, saved.length() - 1);
+                if (saved.startsWith("https://") && saved.length() <= 200) {
+                    SERVER_URL = saved;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void refreshServerUrlFromGithub(final boolean onError) {
+        final long now = SystemClock.elapsedRealtime();
+        long minInterval = onError ? 30000L : 600000L;
+        if (lastServerConfigFetchMs != 0L && (now - lastServerConfigFetchMs) < minInterval) {
+            return;
+        }
+        lastServerConfigFetchMs = now;
+        netPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection) new URL(SERVER_CONFIG_URL + "?t=" + (System.currentTimeMillis() / 60000L)).openConnection();
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(5000);
+                    conn.setRequestMethod("GET");
+                    if (conn.getResponseCode() == 200) {
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                            String line;
+                            while ((line = br.readLine()) != null) sb.append(line);
+                        }
+                        JSONObject json = new JSONObject(sb.toString());
+                        String nextUrl = json.optString("server_url", "").trim();
+                        while (nextUrl.endsWith("/")) nextUrl = nextUrl.substring(0, nextUrl.length() - 1);
+                        if (nextUrl.startsWith("https://") && nextUrl.length() <= 200 && !nextUrl.equals(SERVER_URL)) {
+                            SERVER_URL = nextUrl;
+                            Context ctx = ApplicationLoader.applicationContext;
+                            if (ctx != null) {
+                                ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                                        .edit()
+                                        .putString("exterawall_server_url", nextUrl)
+                                        .apply();
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        });
     }
 
     private static synchronized void installRuntimeHooksIfNeeded() {
@@ -278,6 +346,30 @@ public class Main {
             hooks.addAll(XposedBridge.hookAllMethods(LinearLayoutManager.class, "scrollToPositionWithOffset", scrollToPosHook));
             hooks.addAll(XposedBridge.hookAllMethods(RecyclerView.class, "requestChildRectangleOnScreen", profileRectScrollGuardHook));
             hooks.addAll(XposedBridge.hookAllMethods(RecyclerView.class, "requestChildRectangleOnScreen", profileChildFocusGuardHook));
+            try {
+                Class<?> cFrc = Class.forName("org.telegram.messenger.FileRefController");
+                hooks.addAll(XposedBridge.hookAllMethods(cFrc, "requestReference", new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args != null && param.args.length > 0 && wallMessages.containsKey(param.args[0])) {
+                                param.setResult(null);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }));
+            } catch (Throwable ignored) {
+            }
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(BaseFragment.class, "presentFragment", new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        dismissActivePostActionsPopup();
+                    }
+                }));
+            } catch (Throwable ignored) {
+            }
             try {
                 hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "updateColors", new XC_MethodHook() {
                     @Override
@@ -549,7 +641,7 @@ public class Main {
         @Override
         public void uncaughtException(Thread thread, Throwable throwable) {
             try {
-                if (crashHandlerInstalled && isRulesAccepted()) {
+                if (crashHandlerInstalled && isRulesAccepted() && isAnalyticsEnabled()) {
                     writePendingCrashReport(thread, throwable);
                 }
             } catch (Throwable ignored) {
@@ -652,14 +744,14 @@ public class Main {
     }
 
     private static void flushPendingCrashReportIfNeeded() {
-        if (crashUploadStarted || !isRulesAccepted()) return;
+        if (crashUploadStarted || !isRulesAccepted() || !isAnalyticsEnabled()) return;
         crashUploadStarted = true;
         netPool.execute(new Runnable() {
             @Override
             public void run() {
                 try {
                     Thread.sleep(1500);
-                    if (!isRulesAccepted()) return;
+                    if (!isRulesAccepted() || !isAnalyticsEnabled()) return;
                     Context ctx = ApplicationLoader.applicationContext;
                     if (ctx == null || ctx.getFilesDir() == null) return;
                     File file = new File(ctx.getFilesDir(), CRASH_FILE_NAME);
@@ -919,6 +1011,7 @@ public class Main {
         public void beforeHookedMethod(MethodHookParam param) {
             try {
                 SharedMediaLayout sml = (SharedMediaLayout) param.thisObject;
+                if (!isOurTabActive(sml)) return;
                 View[] pages = getMediaPages(sml);
                 if (pages != null && pages.length > 0 && pages[0] != null) {
                     if (fMediaPageSelectedType == null) {
@@ -1305,7 +1398,7 @@ public class Main {
                 }
                 onOurTabSelected(sml, true);
             } else {
-                onOtherTabSelected(sml);
+                onOtherTabSelectedNow(sml);
                 if (original != null) original.onPageSelected(id, forward);
             }
         }
@@ -1676,34 +1769,38 @@ public class Main {
         });
     }
 
+    private static void onOtherTabSelectedNow(final SharedMediaLayout sml) {
+        try {
+            sml.disableScroll(false);
+            WallLayout wl = layouts.get(sml);
+            if (wl != null) {
+                if (wl.wallSearchActive) {
+                    wl.onWallSearchCollapse();
+                    try {
+                        org.telegram.ui.ActionBar.ActionBarMenuItem si = sml.getSearchItem();
+                        if (si != null && si.isSearchFieldVisible()) si.toggleSearch(true);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                AndroidUtilities.hideKeyboard(wl.inputEdit);
+                wl.inputEdit.clearFocus();
+                wl.setVisibility(View.GONE);
+                wl.notifyVisibilityIfChanged(false);
+            }
+            showMediaPages(sml);
+            BaseFragment pa = getProfileActivity(sml);
+            if (pa instanceof ProfileActivity) {
+                ((ProfileActivity) pa).updateSelectedMediaTabText();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void onOtherTabSelected(final SharedMediaLayout sml) {
         AndroidUtilities.runOnUIThread(new Runnable() {
             @Override
             public void run() {
-                try {
-                    sml.disableScroll(false);
-                    WallLayout wl = layouts.get(sml);
-                    if (wl != null) {
-                        if (wl.wallSearchActive) {
-                            wl.onWallSearchCollapse();
-                            try {
-                                org.telegram.ui.ActionBar.ActionBarMenuItem si = sml.getSearchItem();
-                                if (si != null && si.isSearchFieldVisible()) si.toggleSearch(true);
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                        AndroidUtilities.hideKeyboard(wl.inputEdit);
-                        wl.inputEdit.clearFocus();
-                        wl.setVisibility(View.GONE);
-                        wl.notifyVisibilityIfChanged(false);
-                    }
-                    showMediaPages(sml);
-                    BaseFragment pa = getProfileActivity(sml);
-                    if (pa instanceof ProfileActivity) {
-                        ((ProfileActivity) pa).updateSelectedMediaTabText();
-                    }
-                } catch (Throwable ignored) {
-                }
+                onOtherTabSelectedNow(sml);
             }
         });
     }
@@ -1748,8 +1845,10 @@ public class Main {
 
     private static void showMediaPages(SharedMediaLayout sml) {
         View[] pages = getMediaPages(sml);
-        if (pages != null && pages.length > 0 && pages[0] != null) {
-            pages[0].setVisibility(View.VISIBLE);
+        if (pages != null) {
+            for (View p : pages) {
+                if (p != null) p.setVisibility(View.VISIBLE);
+            }
         }
     }
 
@@ -4465,6 +4564,7 @@ public class Main {
                 @Override
                 public void run() {
                     String errMsg = null;
+                    String antispamAct = "";
                     JSONObject createdPostObj = null;
                     try {
                         JSONObject body = new JSONObject();
@@ -4480,12 +4580,16 @@ public class Main {
                         if (!res.optBoolean("ok", false)) {
                             errMsg = buildPostError(res);
                         } else {
-                            createdPostObj = res.optJSONObject("post");
+                            antispamAct = res.optString("antispam_action", "");
+                            if (antispamAct.isEmpty()) {
+                                createdPostObj = res.optJSONObject("post");
+                            }
                         }
                     } catch (Throwable t) {
                         errMsg = t.getMessage();
                     }
                     final String finalErr = errMsg;
+                    final String finalAntispamAct = antispamAct;
                     final JSONObject finalCreated = createdPostObj;
                     AndroidUtilities.runOnUIThread(new Runnable() {
                         @Override
@@ -4501,6 +4605,16 @@ public class Main {
                                     inputEdit.setSelection(inputEdit.length());
                                 }
                                 handlePostError(finalErr);
+                            } else if (!finalAntispamAct.isEmpty()) {
+                                items.remove(pending);
+                                rebuildDisplayItems();
+                                adapter.notifyDataSetChanged();
+                                emptyView.setVisibility(items.isEmpty() ? VISIBLE : GONE);
+                                updateDatePill();
+                                showBulletin(parentFragment, isRu()
+                                        ? "🛡 Антиспам: дублирующиеся сообщения удалены"
+                                        : "🛡 Anti-spam: duplicate messages removed");
+                                fetchWall();
                             } else {
                                 if (finalCreated != null) {
                                     WallItem real = parseWallItem(finalCreated);
@@ -4850,6 +4964,8 @@ public class Main {
                         JSONObject res = new JSONObject(raw);
                         if (!res.optBoolean("ok", false)) {
                             errMsg = buildPostError(res);
+                        } else if (!res.optString("antispam_action", "").isEmpty()) {
+                            createdPostObj = null;
                         } else {
                             createdPostObj = res.optJSONObject("post");
                         }
@@ -5698,6 +5814,10 @@ public class Main {
                         cEmojiView.getMethod(mname, boolean.class).invoke(emojiView, Boolean.TRUE);
                     } catch (Throwable ignored) {
                     }
+                }
+                try {
+                    cEmojiView.getMethod("setDisableStickerEditor").invoke(emojiView);
+                } catch (Throwable ignored) {
                 }
 
                 Object delProxy = Proxy.newProxyInstance(
@@ -8020,9 +8140,7 @@ public class Main {
                             isRu() ? "Открыть профиль" : "Open profile", false, new Runnable() {
                         @Override
                         public void run() {
-                            Bundle args = new Bundle();
-                            args.putLong("user_id", item.authorId);
-                            parentFragment.presentFragment(new ProfileActivity(args));
+                            openUserProfile(parentFragment, account, item.authorId, item.authorUsername);
                         }
                     });
                 }
@@ -8104,6 +8222,8 @@ public class Main {
                 int popupY = Math.max(dp(36), Math.min(ancLoc[1] - (pendingEnterRcl != null ? dp(56) : 0), screenH - measH - dp(16)));
 
                 popup.showAtLocation(anchor, Gravity.LEFT | Gravity.TOP, popupX, popupY);
+                activePostActionsPopup = new WeakReference<>(popup);
+                activePostActionsRcl = new WeakReference<>(pendingEnterRcl);
                 if (pendingEnterRcl != null) {
                     try {
                         // Skip the enter animation: on some hosts the animator never applies the progress,
@@ -8832,9 +8952,7 @@ public class Main {
                                             if (fid != null && parentFragment != null) {
                                                 long uid = fid.getLong(args[1]);
                                                 if (uid > 0) {
-                                                    Bundle b = new Bundle();
-                                                    b.putLong("user_id", uid);
-                                                    parentFragment.presentFragment(new ProfileActivity(b));
+                                                    openUserProfile(parentFragment, account, uid, null);
                                                 }
                                             }
                                         } catch (Throwable ignored) {
@@ -11349,6 +11467,9 @@ public class Main {
                 }
             }
             int code = conn.getResponseCode();
+            if (code >= 500 || code == 429) {
+                refreshServerUrlFromGithub(true);
+            }
             try (InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream()) {
                 if (is == null) return "{}";
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"))) {
@@ -11364,6 +11485,9 @@ public class Main {
                     return res;
                 }
             }
+        } catch (Exception e) {
+            refreshServerUrlFromGithub(true);
+            throw e;
         } finally {
             if (conn != null) {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
@@ -12247,6 +12371,150 @@ public class Main {
                 }
             }
         });
+    }
+
+    public static void setAntispamMode(final String mode) {
+        final long selfId = getClientUserId();
+        if (selfId <= 0) return;
+        netPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("user_id", selfId);
+                    body.put("antispam_mode", "delete_all".equals(mode) ? "delete_all" : ("keep_first".equals(mode) ? "keep_first" : "off"));
+                    httpRequest("POST", SERVER_URL + "/api/wall/settings", body.toString(), selfId);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    public static boolean isAnalyticsEnabled() {
+        try {
+            Context ctx = ApplicationLoader.applicationContext;
+            if (ctx == null) return true;
+            return ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                    .getBoolean("exterawall_analytics_enabled", true);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    public static void setAnalyticsEnabled(boolean enabled) {
+        try {
+            Context ctx = ApplicationLoader.applicationContext;
+            if (ctx == null) return;
+            ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("exterawall_analytics_enabled", enabled)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void dismissActivePostActionsPopup() {
+        try {
+            WeakReference<org.telegram.ui.ActionBar.ActionBarPopupWindow> pRef = activePostActionsPopup;
+            WeakReference<org.telegram.ui.Components.ReactionsContainerLayout> rRef = activePostActionsRcl;
+            activePostActionsPopup = null;
+            activePostActionsRcl = null;
+            final org.telegram.ui.ActionBar.ActionBarPopupWindow p = pRef != null ? pRef.get() : null;
+            final org.telegram.ui.Components.ReactionsContainerLayout r = rRef != null ? rRef.get() : null;
+            if (r != null) {
+                try { r.dismissParent(false); } catch (Throwable ignored) {
+                    try { r.dismissWindow(); } catch (Throwable ignored2) {}
+                }
+            }
+            if (p != null && p.isShowing()) {
+                try { p.dismiss(false); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void openUserProfile(final BaseFragment frag, final int account, final long userId, final String username) {
+        if (frag == null || userId <= 0) return;
+        try {
+            if (MessagesController.getInstance(account).getUser(userId) != null) {
+                Bundle args = new Bundle();
+                args.putLong("user_id", userId);
+                frag.presentFragment(new ProfileActivity(args));
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (username != null && !username.trim().isEmpty()) {
+            try {
+                MessagesController.getInstance(account).openByUserName(username.trim(), frag, 0);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            Class<?> cReq = Class.forName("org.telegram.tgnet.TLRPC$TL_users_getUsers");
+            Class<?> cInput = Class.forName("org.telegram.tgnet.TLRPC$TL_inputUser");
+            Object req = cReq.getDeclaredConstructor().newInstance();
+            Object iu = cInput.getDeclaredConstructor().newInstance();
+            Field fUid = findField(cInput, "user_id");
+            if (fUid != null) fUid.setLong(iu, userId);
+            Field fIdList = findField(cReq, "id");
+            if (fIdList != null) {
+                Object listObj = fIdList.get(req);
+                if (listObj instanceof List) {
+                    ((List) listObj).add(iu);
+                }
+            }
+            Class<?> cConn = Class.forName("org.telegram.tgnet.ConnectionsManager");
+            Class<?> cCb = Class.forName("org.telegram.tgnet.RequestDelegate");
+            Object connInst = cConn.getMethod("getInstance", int.class).invoke(null, account);
+            Object cb = Proxy.newProxyInstance(cCb.getClassLoader(), new Class<?>[]{cCb}, new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("run".equals(method.getName()) && args != null && args.length >= 1) {
+                        final Object resp = args[0];
+                        AndroidUtilities.runOnUIThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                boolean opened = false;
+                                try {
+                                    if (resp != null) {
+                                        Field fVec = findField(resp.getClass(), "objects");
+                                        Object vec = fVec != null ? fVec.get(resp) : null;
+                                        if (vec instanceof ArrayList && !((ArrayList<?>) vec).isEmpty()) {
+                                            MessagesController.getInstance(account).putUsers((ArrayList) vec, false);
+                                            if (MessagesController.getInstance(account).getUser(userId) != null) {
+                                                Bundle args2 = new Bundle();
+                                                args2.putLong("user_id", userId);
+                                                frag.presentFragment(new ProfileActivity(args2));
+                                                opened = true;
+                                            }
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                if (!opened) {
+                                    showBulletin(frag, isRu()
+                                            ? "Профиль недоступен (пользователь не найден в Telegram)"
+                                            : "Profile unavailable (user not found)");
+                                }
+                            }
+                        });
+                    }
+                    return null;
+                }
+            });
+            for (Method m : cConn.getMethods()) {
+                if ("sendRequest".equals(m.getName()) && m.getParameterTypes().length == 2) {
+                    m.invoke(connInst, req, cb);
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            showBulletin(frag, isRu()
+                    ? "Профиль недоступен"
+                    : "Profile unavailable");
+        }
     }
 
     public static void setCooldownMode(final String mode) {
@@ -14342,6 +14610,7 @@ public class Main {
         while (leadTrim < raw.length() && Character.isWhitespace(raw.charAt(leadTrim))) leadTrim++;
         raw = raw.trim();
 
+        boolean allowCustomEmoji = Boolean.TRUE.equals(specialAccessCache.get(Long.valueOf(getClientUserId())));
         // Extract native Spannable spans (formatting + AnimatedEmojiSpan/CustomEmojiMarker)
         if (cs instanceof Spannable) {
             Spannable sp = (Spannable) cs;
@@ -14356,6 +14625,7 @@ public class Main {
                     if (en <= st) continue;
                     try {
                         if (span instanceof CustomEmojiMarker) {
+                            if (!allowCustomEmoji) continue;
                             long docId = ((CustomEmojiMarker) span).documentId;
                             if (docId != 0L) {
                                 JSONObject eo = new JSONObject();
@@ -14366,6 +14636,7 @@ public class Main {
                                 res.entities.put(eo);
                             }
                         } else if (span.getClass().getName().contains("AnimatedEmojiSpan")) {
+                            if (!allowCustomEmoji) continue;
                             Field fDocId = findField(span.getClass(), "documentId");
                             long docId = fDocId != null ? fDocId.getLong(span) : 0L;
                             if (docId != 0L) {
@@ -14637,6 +14908,26 @@ public class Main {
             if (setId != 0L) o.put("set_id", setId);
             if (setAccessHash != 0L) o.put("set_access_hash", setAccessHash);
             if (!setShortName.isEmpty()) o.put("set_short_name", setShortName);
+            try {
+                if (doc instanceof TLObject) {
+                    File path = FileLoader.getInstance(UserConfig.selectedAccount).getPathToAttach((TLObject) doc, true);
+                    if (path == null || !path.exists() || path.length() <= 0L) {
+                        path = FileLoader.getInstance(UserConfig.selectedAccount).getPathToAttach((TLObject) doc, false);
+                    }
+                    if (path != null && path.exists() && path.length() > 0L && path.length() <= 16L * 1024L * 1024L) {
+                        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                        byte[] buf = new byte[8192];
+                        try (FileInputStream fis = new FileInputStream(path)) {
+                            int r;
+                            while ((r = fis.read(buf)) > 0) {
+                                md.update(buf, 0, r);
+                            }
+                        }
+                        o.put("sha256_b64", Base64.encodeToString(md.digest(), Base64.NO_WRAP));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             return o;
         } catch (Throwable t) {
             return null;
