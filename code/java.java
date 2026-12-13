@@ -147,8 +147,8 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 public class Main {
-    public static final int VERSION_CODE = 3;
-    public static final String PLUGIN_VERSION = "1.0.2";
+    public static final int VERSION_CODE = 16;
+    public static final String PLUGIN_VERSION = "1.1.0";
     public static final int WALL_API_VERSION = 1;
     public static final int WALL_MAX_POST_LEN = 1024;
     private static final String CRASH_FILE_NAME = "exterawall_pending_crash.json";
@@ -362,6 +362,41 @@ public class Main {
             } catch (Throwable ignored) {
             }
             try {
+                hooks.addAll(XposedBridge.hookAllMethods(DownloadController.class, "onDownloadStart", new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof MessageObject
+                                    && wallMessages.containsKey(param.args[0])) {
+                                param.setResult(null);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }));
+                hooks.addAll(XposedBridge.hookAllMethods(DownloadController.class, "onDownloadFail", new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof MessageObject
+                                    && wallMessages.containsKey(param.args[0])) {
+                                MessageObject mo = (MessageObject) param.args[0];
+                                mo.putInDownloadsStore = false;
+                                if (param.thisObject instanceof DownloadController) {
+                                    DownloadController dc = (DownloadController) param.thisObject;
+                                    if (dc.downloadingFiles != null) {
+                                        dc.downloadingFiles.remove(mo);
+                                    }
+                                }
+                                param.setResult(null);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }));
+            } catch (Throwable ignored) {
+            }
+            try {
                 hooks.addAll(XposedBridge.hookAllMethods(BaseFragment.class, "presentFragment", new XC_MethodHook() {
                     @Override
                     public void beforeHookedMethod(MethodHookParam param) {
@@ -430,6 +465,13 @@ public class Main {
                     BaseFragment frag = (BaseFragment) param.thisObject;
                     boolean invoked = param.args != null && param.args.length > 0 && Boolean.TRUE.equals(param.args[0]);
                     for (WallLayout wl : openWalls) {
+                        if (wl != null && wl.parentFragment == frag && wl.activeQuoteOverlay != null && wl.dismissQuoteOverlay != null) {
+                            if (invoked) {
+                                wl.dismissQuoteOverlay.run();
+                            }
+                            param.setResult(Boolean.FALSE);
+                            return;
+                        }
                         if (wl != null && wl.parentFragment == frag && wl.isNativeEmojiOpen()) {
                             if (invoked) {
                                 if (wl.isEmojiSearchOpen()) {
@@ -1950,6 +1992,7 @@ public class Main {
         long replyToId;
         String replyAuthor;
         String replyPreview;
+        String replyQuote;
         JSONObject media;
         final List<ReactionItem> reactions = new ArrayList<>();
         boolean isDateHeader;
@@ -2015,9 +2058,18 @@ public class Main {
         private int maxPostLen = WALL_MAX_POST_LEN;
 
         private final LinearLayout replyBanner;
+        private final ImageView replyBannerIcon;
         private final View replyBannerBar;
         private final TextView replyBannerTitle;
         private final TextView replyBannerSub;
+        private String replyQuoteText = "";
+        private org.telegram.ui.Cells.TextSelectionHelper.ChatListTextSelectionHelper textSelectionHelper;
+        private View textSelectionOverlay;
+        private View activeQuoteOverlay;
+        private Runnable dismissQuoteOverlay;
+        private static final String PREVIEW_DEX_B64 =
+                "ZGV4CjAzOAA8nxHNq26Fki9+kX+eQdXaOmcnIleOVrq8CAAAcAAAAHhWNBIAAAAAAAAAABwIAAAnAAAAcAAAABIAAAAMAQAABwAAAFQBAAABAAAAqAEAAA0AAACwAQAAAQAAABgCAACEBgAAOAIAACQEAAAsBAAALwQAADUEAAA5BAAAVAQAAIsEAACgBAAAtAQAAMgEAADvBAAACwUAADoFAABbBQAAfAUAAJwFAADfBQAAEAYAAFkGAABcBgAAaAYAAHUGAAB6BgAAfgYAAJsGAACeBgAAswYAAL0GAADGBgAAzgYAANkGAADoBgAA/QYAAAkHAAAWBwAAIwcAADYHAAA/BwAASwcAAAEAAAAEAAAABQAAAAYAAAAHAAAACAAAAAkAAAAKAAAACwAAAAwAAAANAAAADgAAAA8AAAAQAAAAEQAAABIAAAAYAAAAGQAAAAMAAAADAAAA2AMAAAIAAAAEAAAA4AMAABIAAAAPAAAAAAAAABQAAAAPAAAA7AMAABMAAAAPAAAABAQAABUAAAAPAAAAHAQAABYAAAAPAAAA2AMAAAIABgAbAAAAAgAEAAAAAAACAAUAGgAAAAIABgAdAAAAAgAGAB4AAAACAAIAHwAAAAIAAgAgAAAAAgACACEAAAACAAIAIgAAAAIABgAjAAAAAgACACUAAAADAAAAJAAAAAYAAQAcAAAADQADAAAAAAACAAAAAQAAAA0AAAAAAAAAFwAAAAAAAADqBwAAAAAAABUACgALAAAAmgMAABsAAAAH9R8FCgASBggIEQAfCAwAEgIHsAfBB9MH5AIHEAACCRIAAgoTAHYLDAAAAAgMFABbvAAADgAAAAQAAwAEAAEAqwMAABUAAABUEAAAOAASAFQQAABxEAoAAwAMAyQgEQAyAAwCEgNyQAsAECMoAg0CDgAAAAQAAAAOAAEAAQATAAMAAgADAAAAtQMAAAYAAAAaAB0AcDABAAECDgADAAIAAwAAALoDAAAGAAAAGgAeAHAwAQABAg4AAQABAAAAAAC/AwAAAQAAAA4AAAABAAEAAAAAAMMDAAABAAAADgAAAAMAAQADAAAAxwMAAAcAAAAaACEAEgFwMAEAAgEOAAAAAwABAAMAAADLAwAABwAAABoAIgASAXAwAQACAQ4AAAACAAIAAAAAAM8DAAABAAAADgAAAAMAAQADAAAA1AMAAAcAAAAaACUAEgFwMAEAAgEOABcJAAAAAAAAAAAADgEWD0sAHAIAAA5M4hwgACoBAA4AKwEADgAmAA4AJQAOACcADgAoAA4AJAEADgApAA4AAQAAABAAAAADAAAABAAHABEAAAAKAAAAAQALAA4ACAAKAAkAAAAMAAAAEAAJAAAAAQAOAAgABAAAAAQAAAAQAAYAAAACAAAABQAQAAY8aW5pdD4AAUkABExMTEwAAkxaABlMYW5kcm9pZC9jb250ZW50L0NvbnRleHQ7ADVMY29tL2V4dGVyYXBsdWdpbnMvRXh0ZXJhV2FsbC9XYWxsTWVzc2FnZVByZXZpZXdWaWV3OwATTGphdmEvbGFuZy9Cb29sZWFuOwASTGphdmEvbGFuZy9PYmplY3Q7ABJMamF2YS9sYW5nL1N0cmluZzsAJUxqYXZhL2xhbmcvcmVmbGVjdC9JbnZvY2F0aW9uSGFuZGxlcjsAGkxqYXZhL2xhbmcvcmVmbGVjdC9NZXRob2Q7AC1Mb3JnL3RlbGVncmFtL21lc3Nlbmdlci9NZXNzYWdlUHJldmlld1BhcmFtczsAH0xvcmcvdGVsZWdyYW0vdGduZXQvVExSUEMkQ2hhdDsAH0xvcmcvdGVsZWdyYW0vdGduZXQvVExSUEMkVXNlcjsAHkxvcmcvdGVsZWdyYW0vdWkvQ2hhdEFjdGl2aXR5OwBBTG9yZy90ZWxlZ3JhbS91aS9Db21wb25lbnRzL01lc3NhZ2VQcmV2aWV3VmlldyRSZXNvdXJjZXNEZWxlZ2F0ZTsAL0xvcmcvdGVsZWdyYW0vdWkvQ29tcG9uZW50cy9NZXNzYWdlUHJldmlld1ZpZXc7AEdMb3JnL3RlbGVncmFtL3VpL0NvbXBvbmVudHMvYmx1cjMvQmx1cnJlZEJhY2tncm91bmREcmF3YWJsZVZpZXdGYWN0b3J5OwABVgAKVkxMTExJTElaTAALVkxMTExMTElMSVoAA1ZMWgACVloAG1dhbGxNZXNzYWdlUHJldmlld1ZpZXcuamF2YQABWgATW0xqYXZhL2xhbmcvT2JqZWN0OwAIZGlzcGF0Y2gAB2hhbmRsZXIABmludm9rZQAJb25EaXNtaXNzAA1vbkZ1bGxEaXNtaXNzABNvblF1b3RlU2VsZWN0ZWRQYXJ0AApyZW1vdmVMaW5rAAtyZW1vdmVRdW90ZQALcmVtb3ZlUmVwbHkAEXNlbGVjdEFub3RoZXJDaGF0AAd2YWx1ZU9mAAp2aWV3SW5DaGF0AJwBfn5EOHsiYmFja2VuZCI6ImRleCIsImNvbXBpbGF0aW9uLW1vZGUiOiJkZWJ1ZyIsImhhcy1jaGVja3N1bXMiOmZhbHNlLCJtaW4tYXBpIjoyNiwic2hhLTEiOiIwODRhODkxMjZhZTA1OTZjNTk5MTQzZGY1N2E2NTQ2NDZhZjI4MzEzIiwidmVyc2lvbiI6IjkuMi40LWRldiJ9AAABAggAEgCBgAS4BAECgAUCAcgFAQHkBQEBgAYBAZQGAQGoBgEByAYBAegGAQH8BgAADQAAAAAAAAABAAAAAAAAAAEAAAAnAAAAcAAAAAIAAAASAAAADAEAAAMAAAAHAAAAVAEAAAQAAAABAAAAqAEAAAUAAAANAAAAsAEAAAYAAAABAAAAGAIAAAEgAAAKAAAAOAIAAAMgAAAKAAAAmgMAAAEQAAAFAAAA2AMAAAIgAAAnAAAAJAQAAAAgAAABAAAA6gcAAAAQAAABAAAAHAgAAA==";
+        private static volatile Class<?> cWallPreviewView;
         private final ImageView replyBannerClose;
         private final LinearLayout pinnedBanner;
         private final View pinnedBannerBar;
@@ -2035,6 +2087,7 @@ public class Main {
         private Theme.ResourcesProvider customCellResourcesProvider;
         private android.graphics.drawable.Drawable customBackgroundDrawable;
         private android.graphics.drawable.Drawable customComposerBackground;
+        private android.graphics.drawable.Drawable composerGlassDrawable;
         private android.graphics.drawable.Drawable customBannerBackground;
         private boolean useDefaultWallpaper = true;
         private Integer customComposerTextColor;
@@ -2083,6 +2136,7 @@ public class Main {
         private long animatePostId = 0L;
         private boolean animateNextPost = false;
         private long highlightPostId = 0L;
+        private String highlightQuoteText = "";
         private long nextTempPostId = -1L;
         private final java.util.HashSet<Long> selectedPostIds = new java.util.HashSet<>();
         private LinearLayout selectionBar;
@@ -2258,6 +2312,12 @@ public class Main {
             composer.setMinimumHeight(dp(48));
             composer.setBackgroundColor(themeColor(Theme.key_chat_messagePanelBackground, 0xFF1E2630));
             composer.setPadding(dp(8), dp(2), dp(4), dp(2));
+            composer.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, android.graphics.Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(24));
+                }
+            });
 
             avatarSwitchBtn = new BackupImageView(ctx);
             avatarSwitchBtn.setRoundRadius(dp(17));
@@ -2352,6 +2412,7 @@ public class Main {
 
             if (wallEnterView != null && wallEnterView.messageEditText != null) {
                 composer.setPadding(dp(4), 0, 0, 0);
+                wallEnterView.setBackground(null);
                 inputEdit = wallEnterView.messageEditText;
                 inputEdit.setOnFocusChangeListener(new OnFocusChangeListener() {
                     @Override
@@ -2468,13 +2529,20 @@ public class Main {
             }
             updateAvatarSwitch();
 
-            // Reply / Edit banner above composer (native ChatActivity topPanel style)
+            // Reply / Edit banner above composer (official Telegram floating style)
             replyBanner = new LinearLayout(ctx);
             replyBanner.setTag("exterawall_reply_banner");
             replyBanner.setOrientation(LinearLayout.HORIZONTAL);
             replyBanner.setGravity(Gravity.CENTER_VERTICAL);
-            replyBanner.setBackgroundColor(themeColor(Theme.key_chat_messagePanelBackground, 0xFF1E2630));
-            replyBanner.setPadding(dp(12), dp(6), dp(6), dp(6));
+            replyBanner.setPadding(dp(10), dp(6), dp(6), dp(6));
+            replyBannerIcon = new ImageView(ctx);
+            replyBannerIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            int repIconRes = resolveAnyDrawable("msg_panel_reply", "msg_reply");
+            if (repIconRes != 0) replyBannerIcon.setImageResource(repIconRes);
+            replyBannerIcon.setColorFilter(new PorterDuffColorFilter(
+                    themeColor(Theme.key_chat_topPanelTitle, 0xFF4EA4F6),
+                    PorterDuff.Mode.MULTIPLY));
+            replyBanner.addView(replyBannerIcon, LayoutHelper.createLinear(22, 22, 0, 0, 8, 0));
             replyBannerBar = new View(ctx);
             replyBannerBar.setBackgroundColor(themeColor(Theme.key_chat_inReplyLine, themeColor(Theme.key_chat_topPanelLine, 0xFF4EA4F6)));
             replyBanner.addView(replyBannerBar, LayoutHelper.createLinear(2, 28, 0, 0, 10, 0));
@@ -2513,12 +2581,21 @@ public class Main {
             });
             replyBanner.addView(replyBannerClose, LayoutHelper.createLinear(36, 36));
             replyBanner.setVisibility(GONE);
-            innerColumn.addView(replyBanner, LayoutHelper.createLinear(-1, -2));
+            replyBanner.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (replyToItem != null && editingItem == null) {
+                        openReplyQuoteSheet(replyToItem);
+                    }
+                }
+            });
+            innerColumn.addView(replyBanner, LayoutHelper.createLinear(-1, -2, 8, 4, 8, 0));
 
-            innerColumn.addView(composer, LayoutHelper.createLinear(-1, -2));
+            innerColumn.addView(composer, LayoutHelper.createLinear(-1, -2, 8, 4, 8, 6));
 
             composerShadow = new View(ctx);
             composerShadow.setBackgroundColor(themeColor(Theme.key_chat_messagePanelShadow, 0x1F000000));
+            composerShadow.setVisibility(GONE);
             innerColumn.addView(composerShadow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
 
             composerNotice = new TextView(ctx);
@@ -2589,7 +2666,23 @@ public class Main {
             innerColumn.addView(pinnedBanner, LayoutHelper.createLinear(-1, -2));
 
             // Real Telegram RecyclerListView with ChatMessageCell items (newest at top)
-            feedWrap = new FrameLayout(ctx);
+            feedWrap = new FrameLayout(ctx) {
+                @Override
+                public boolean dispatchTouchEvent(MotionEvent ev) {
+                    if (textSelectionHelper != null && textSelectionOverlay != null) {
+                        ev.offsetLocation(-textSelectionOverlay.getX(), -textSelectionOverlay.getY());
+                        if (textSelectionHelper.isInSelectionMode() && textSelectionOverlay.onTouchEvent(ev)) {
+                            return true;
+                        }
+                        ev.offsetLocation(textSelectionOverlay.getX(), textSelectionOverlay.getY());
+                        if (textSelectionOverlay instanceof org.telegram.ui.Cells.TextSelectionHelper.TextSelectionOverlay
+                                && ((org.telegram.ui.Cells.TextSelectionHelper.TextSelectionOverlay) textSelectionOverlay).checkOnTap(ev)) {
+                            ev.setAction(MotionEvent.ACTION_CANCEL);
+                        }
+                    }
+                    return super.dispatchTouchEvent(ev);
+                }
+            };
             listView = new RecyclerListView(ctx) {
                 @Override
                 public void scrollBy(int x, int y) {
@@ -2682,6 +2775,9 @@ public class Main {
             listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
                 @Override
                 public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
+                    if (textSelectionHelper != null) {
+                        try { textSelectionHelper.onParentScrolled(); } catch (Throwable ignored) {}
+                    }
                     updateDatePill();
                     if (hasMore && !isLoading && !isLoadingMore && recyclerView.getLayoutManager() instanceof LinearLayoutManager) {
                         int lastVisible = ((LinearLayoutManager) recyclerView.getLayoutManager()).findLastVisibleItemPosition();
@@ -2749,6 +2845,69 @@ public class Main {
                 }
             });
             feedWrap.addView(listView, LayoutHelper.createFrameMatchParent());
+            try {
+                textSelectionHelper = new org.telegram.ui.Cells.TextSelectionHelper.ChatListTextSelectionHelper() {
+                    @Override
+                    public boolean canShowQuote() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean canCopy() {
+                        return true;
+                    }
+
+                    @Override
+                    public void onQuoteClick(MessageObject messageObject, int start, int end, CharSequence text) {
+                        if (messageObject == null) return;
+                        String raw = text != null ? text.toString() : "";
+                        if (raw.isEmpty() && messageObject.messageOwner != null && messageObject.messageOwner.message != null) {
+                            int s = Math.max(0, Math.min(start, messageObject.messageOwner.message.length()));
+                            int e = Math.max(s, Math.min(end, messageObject.messageOwner.message.length()));
+                            raw = messageObject.messageOwner.message.substring(s, e);
+                        }
+                        raw = raw.trim();
+                        if (raw.length() > 1024) raw = raw.substring(0, 1024);
+                        if (raw.isEmpty()) return;
+                        WallItem target = null;
+                        int mid = messageObject.getId();
+                        for (WallItem wi : items) {
+                            if (wi != null && (wi.msgObj == messageObject || wi.id == mid)) {
+                                target = wi;
+                                break;
+                            }
+                        }
+                        if (target == null && pinnedPost != null && (pinnedPost.msgObj == messageObject || pinnedPost.id == mid)) {
+                            target = pinnedPost;
+                        }
+                        if (target == null) return;
+                        clear();
+                        editingItem = null;
+                        replyToItem = target;
+                        replyQuoteText = raw;
+                        if (wallEnterView != null) wallEnterView.setWallEditMode(false);
+                        String auth = target.isAnonymous ? anonDisplayName(target) : target.authorName;
+                        replyBannerTitle.setText((isRu() ? "Ответ для " : "Reply to ") + auth);
+                        replyBannerSub.setText("«" + raw + "»");
+                        replyBanner.setVisibility(VISIBLE);
+                        inputEdit.requestFocus();
+                        AndroidUtilities.showKeyboard(inputEdit);
+                    }
+                };
+                try {
+                    Field fPrv = org.telegram.ui.Cells.TextSelectionHelper.class.getDeclaredField("parentRecyclerView");
+                    fPrv.setAccessible(true);
+                    fPrv.set(textSelectionHelper, listView);
+                } catch (Throwable ignored) {
+                }
+                textSelectionOverlay = textSelectionHelper.getOverlayView(ctx);
+                if (textSelectionOverlay != null) {
+                    feedWrap.addView(textSelectionOverlay, LayoutHelper.createFrameMatchParent());
+                }
+            } catch (Throwable ignored) {
+                textSelectionHelper = null;
+                textSelectionOverlay = null;
+            }
 
             datePill = new TextView(ctx);
             datePill.setTag("exterawall_date_pill");
@@ -3341,10 +3500,9 @@ public class Main {
         }
 
         private int wallColor(int key, int fallback) {
-            Theme.ResourcesProvider rp = resolveResourcesProvider();
-            if (rp != null) {
+            if (customResourcesProvider != null) {
                 try {
-                    return Theme.getColor(key, rp);
+                    return Theme.getColor(key, customResourcesProvider);
                 } catch (Throwable ignored) {
                 }
             }
@@ -3373,23 +3531,6 @@ public class Main {
                     }
                 }
 
-                if (customComposerBackground != null) {
-                    composer.setBackground(customComposerBackground);
-                } else {
-                    composer.setBackgroundColor(panelBg);
-                }
-
-                if (customBannerBackground != null) {
-                    android.graphics.drawable.Drawable.ConstantState rs = customBannerBackground.getConstantState();
-                    replyBanner.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
-                    pinnedBanner.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
-                    composerNotice.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
-                } else {
-                    replyBanner.setBackgroundColor(panelBg);
-                    pinnedBanner.setBackgroundColor(topPanelBg);
-                    composerNotice.setBackgroundColor(panelBg);
-                }
-
                 int textCol = customComposerTextColor != null
                         ? customComposerTextColor.intValue()
                         : wallColor(Theme.key_chat_messagePanelText, 0xFFFFFFFF);
@@ -3403,6 +3544,59 @@ public class Main {
                         ? customComposerSendColor.intValue()
                         : wallColor(Theme.key_chat_messagePanelSend, 0xFF4EA4F6);
 
+                if (customComposerBackground != null) {
+                    composer.setBackground(customComposerBackground);
+                    composer.setClipToOutline(false);
+                } else {
+                    boolean glassOn = isLiquidGlassEnabled();
+                    if (glassOn) {
+                        if (composerGlassDrawable == null) {
+                            composerGlassDrawable = createComposerGlassDrawable(composer, parentFragment, effectiveCellProvider());
+                        }
+                        if (composerGlassDrawable != null) {
+                            try {
+                                composerGlassDrawable.getClass().getMethod("updateColors").invoke(composerGlassDrawable);
+                            } catch (Throwable ignored) {
+                            }
+                            composer.setBackground(composerGlassDrawable);
+                            composer.setClipToOutline(true);
+                        } else {
+                            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+                            gd.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+                            gd.setCornerRadius(dp(24));
+                            gd.setColor(androidx.core.graphics.ColorUtils.setAlphaComponent(panelBg, 212));
+                            gd.setStroke(Math.max(1, dp(1)), androidx.core.graphics.ColorUtils.setAlphaComponent(textCol, 28));
+                            composer.setBackground(gd);
+                            composer.setClipToOutline(true);
+                        }
+                    } else {
+                        composerGlassDrawable = null;
+                        android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+                        gd.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+                        gd.setCornerRadius(dp(24));
+                        gd.setColor(panelBg);
+                        gd.setStroke(Math.max(1, dp(1)), androidx.core.graphics.ColorUtils.setAlphaComponent(textCol, 18));
+                        composer.setBackground(gd);
+                        composer.setClipToOutline(true);
+                    }
+                }
+
+                if (customBannerBackground != null) {
+                    android.graphics.drawable.Drawable.ConstantState rs = customBannerBackground.getConstantState();
+                    replyBanner.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
+                    pinnedBanner.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
+                    composerNotice.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
+                } else {
+                    android.graphics.drawable.GradientDrawable rbGd = new android.graphics.drawable.GradientDrawable();
+                    rbGd.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+                    rbGd.setCornerRadius(dp(18));
+                    rbGd.setColor(isLiquidGlassEnabled() ? androidx.core.graphics.ColorUtils.setAlphaComponent(panelBg, 212) : panelBg);
+                    rbGd.setStroke(Math.max(1, dp(1)), androidx.core.graphics.ColorUtils.setAlphaComponent(textCol, 20));
+                    replyBanner.setBackground(rbGd);
+                    pinnedBanner.setBackgroundColor(topPanelBg);
+                    composerNotice.setBackgroundColor(panelBg);
+                }
+
                 inputEdit.setTextColor(textCol);
                 inputEdit.setHintTextColor(hintCol);
                 try {
@@ -3415,6 +3609,7 @@ public class Main {
                 if (wallEnterView != null) {
                     try { wallEnterView.updateColors(); } catch (Throwable ignored) {}
                     try { wallEnterView.hideUnneededButtons(); } catch (Throwable ignored) {}
+                    try { wallEnterView.setWillNotDraw(true); } catch (Throwable ignored) {}
                 } else {
                     if (stickerBtn instanceof ImageView) {
                         ((ImageView) stickerBtn).setColorFilter(new PorterDuffColorFilter(iconCol, PorterDuff.Mode.MULTIPLY));
@@ -3441,6 +3636,9 @@ public class Main {
                 int topClose = wallColor(Theme.key_chat_topPanelClose, iconCol);
                 int selectorCol = wallColor(Theme.key_listSelector, 0x22888888);
 
+                if (replyBannerIcon != null) {
+                    replyBannerIcon.setColorFilter(new PorterDuffColorFilter(topTitle, PorterDuff.Mode.MULTIPLY));
+                }
                 if (replyBannerBar != null) replyBannerBar.setBackgroundColor(replyLine);
                 replyBannerTitle.setTextColor(topTitle);
                 replyBannerSub.setTextColor(topMsg);
@@ -3860,6 +4058,7 @@ public class Main {
             item.replyToId = o.optLong("reply_to_id", 0L);
             item.replyAuthor = o.optString("reply_author", "");
             item.replyPreview = o.optString("reply_preview", "");
+            item.replyQuote = o.optString("reply_quote", "");
             item.media = o.optJSONObject("media");
             if (item.media != null) {
                 String mediaType = item.media.optString("type", "");
@@ -3929,8 +4128,280 @@ public class Main {
             }
         }
 
+        private void openReplyQuoteSheet(final WallItem target) {
+            try {
+                if (target == null || target.msgObj == null || parentFragment == null) return;
+                if (activeQuoteOverlay != null) return;
+                final Context uiCtx = parentFragment.getParentActivity() != null
+                        ? parentFragment.getParentActivity()
+                        : getContext();
+                if (uiCtx == null) return;
+                View fv = parentFragment.getFragmentView();
+                if (!(fv instanceof ViewGroup)) return;
+                final ViewGroup host = (ViewGroup) fv;
+
+                if (cWallPreviewView == null) {
+                    byte[] dexBytes = Base64.decode(PREVIEW_DEX_B64, Base64.NO_WRAP);
+                    dalvik.system.InMemoryDexClassLoader loader = new dalvik.system.InMemoryDexClassLoader(
+                            java.nio.ByteBuffer.wrap(dexBytes),
+                            org.telegram.ui.Components.MessagePreviewView.class.getClassLoader());
+                    cWallPreviewView = loader.loadClass("com.exteraplugins.ExteraWall.WallMessagePreviewView");
+                }
+
+                org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory blurFactory = null;
+                try {
+                    Method mGetGlass = null;
+                    Class<?> cls = parentFragment.getClass();
+                    while (cls != null && cls != Object.class) {
+                        try {
+                            mGetGlass = cls.getDeclaredMethod("getBaseSimpleGlass");
+                            mGetGlass.setAccessible(true);
+                            break;
+                        } catch (NoSuchMethodException ignored) {
+                            cls = cls.getSuperclass();
+                        }
+                    }
+                    if (mGetGlass != null) {
+                        Object sg = mGetGlass.invoke(parentFragment);
+                        if (sg != null) {
+                            Field ff = findField(sg.getClass(), "factory");
+                            if (ff != null && ff.get(sg) instanceof org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory) {
+                                blurFactory = (org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory) ff.get(sg);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (blurFactory == null) {
+                    try {
+                        Class<?> cSource = Class.forName("org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor");
+                        Object src = cSource.getDeclaredConstructor().newInstance();
+                        blurFactory = (org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory)
+                                org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory.class
+                                        .getConstructor(Class.forName("org.telegram.ui.Components.blur3.source.BlurredBackgroundSource"))
+                                        .newInstance(src);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (blurFactory == null) return;
+
+                final Theme.ResourcesProvider baseRp = effectiveCellProvider();
+                final android.graphics.drawable.Drawable fallbackWp;
+                android.graphics.drawable.Drawable cachedWp = null;
+                try { cachedWp = Theme.getCachedWallpaper(); } catch (Throwable ignored) {}
+                fallbackWp = cachedWp != null
+                        ? cachedWp
+                        : new android.graphics.drawable.ColorDrawable(themeColor(Theme.key_chat_wallpaper, 0xFF151E27));
+                Class<?> cResDel = Class.forName("org.telegram.ui.Components.MessagePreviewView$ResourcesDelegate");
+                Object resDel = Proxy.newProxyInstance(
+                        cResDel.getClassLoader(),
+                        new Class<?>[]{cResDel},
+                        new InvocationHandler() {
+                            @Override
+                            public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                                String mName = method.getName();
+                                if ("getWallpaperDrawable".equals(mName)) {
+                                    if (baseRp != null) {
+                                        try {
+                                            Object r = method.invoke(baseRp, args);
+                                            if (r instanceof android.graphics.drawable.Drawable) return r;
+                                        } catch (Throwable ignored) {}
+                                    }
+                                    return fallbackWp;
+                                }
+                                if ("isWallpaperMotion".equals(mName)) {
+                                    return Boolean.FALSE;
+                                }
+                                if ("getColor".equals(mName) && args != null && args.length == 1 && args[0] instanceof Integer) {
+                                    int key = ((Integer) args[0]).intValue();
+                                    if (baseRp != null) {
+                                        try {
+                                            int c = baseRp.getColor(key);
+                                            if (c != 0) return Integer.valueOf(c);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                    try {
+                                        return Integer.valueOf(Theme.getColor(key));
+                                    } catch (Throwable ignored) {}
+                                }
+                                if (baseRp != null) {
+                                    try {
+                                        return method.invoke(baseRp, args);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                Class<?> rt = method.getReturnType();
+                                if (rt == int.class) return Integer.valueOf(0);
+                                if (rt == boolean.class) return Boolean.FALSE;
+                                if (rt == float.class) return Float.valueOf(0f);
+                                return null;
+                            }
+                        });
+
+                final org.telegram.messenger.MessagePreviewParams params =
+                        new org.telegram.messenger.MessagePreviewParams(false, false, false);
+                final Class<?> cReplyQuote = Class.forName("org.telegram.ui.ChatActivity$ReplyQuote");
+                Object initQuote = null;
+                if (replyQuoteText != null && !replyQuoteText.isEmpty() && target.text != null) {
+                    int idx = target.text.indexOf(replyQuoteText);
+                    if (idx >= 0) {
+                        Method mFrom = cReplyQuote.getMethod("from", MessageObject.class, int.class, int.class);
+                        initQuote = mFrom.invoke(null, target.msgObj, Integer.valueOf(idx), Integer.valueOf(idx + replyQuoteText.length()));
+                    }
+                }
+                Method mUpdateReply = org.telegram.messenger.MessagePreviewParams.class.getMethod(
+                        "updateReply", MessageObject.class, Class.forName("org.telegram.messenger.MessageObject$GroupedMessages"), long.class, cReplyQuote);
+                mUpdateReply.invoke(params, target.msgObj, null, Long.valueOf(-dialogId), initQuote);
+
+                Object targetUser = MessagesController.getInstance(account).getUser(Long.valueOf(dialogId));
+                final FrameLayout scrimWrap = new FrameLayout(uiCtx);
+                scrimWrap.setBackgroundColor(0x90000000);
+                scrimWrap.setClickable(true);
+                scrimWrap.setFocusable(true);
+                scrimWrap.setAlpha(0f);
+
+                final View[] previewRef = new View[1];
+                InvocationHandler cb = new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if (args == null || args.length == 0 || !(args[0] instanceof String)) return null;
+                        String ev = (String) args[0];
+                        boolean canShowKeyboard = args.length > 1 && Boolean.TRUE.equals(args[1]);
+                        View pv = previewRef[0];
+                        if ("removeQuote".equals(ev)) {
+                            replyQuoteText = "";
+                            try {
+                                Field fq = findField(params.getClass(), "quote");
+                                if (fq != null) fq.set(params, null);
+                            } catch (Throwable ignored) {
+                            }
+                            if (replyToItem != null) {
+                                String auth = replyToItem.isAnonymous ? anonDisplayName(replyToItem) : replyToItem.authorName;
+                                replyBannerTitle.setText((isRu() ? "Ответ для " : "Reply to ") + auth);
+                                String pvt = replyToItem.text != null ? replyToItem.text.trim() : "";
+                                if (pvt.isEmpty() && replyToItem.media != null) pvt = "Sticker / GIF";
+                                replyBannerSub.setText(pvt);
+                            }
+                            if (pv != null) {
+                                try { pv.getClass().getMethod("dismiss", boolean.class).invoke(pv, Boolean.TRUE); } catch (Throwable ignored) {}
+                            }
+                        } else if ("removeReply".equals(ev)) {
+                            try {
+                                Field fq = findField(params.getClass(), "quote");
+                                if (fq != null) fq.set(params, null);
+                            } catch (Throwable ignored) {
+                            }
+                            clearReplyOrEdit();
+                            if (pv != null) {
+                                try { pv.getClass().getMethod("dismiss", boolean.class).invoke(pv, Boolean.TRUE); } catch (Throwable ignored) {}
+                            }
+                        } else if ("viewInChat".equals(ev)) {
+                            if (pv != null) {
+                                try { pv.getClass().getMethod("dismiss", boolean.class).invoke(pv, Boolean.TRUE); } catch (Throwable ignored) {}
+                            }
+                            scrollToPostId(target.id);
+                        } else if ("onDismiss".equals(ev)) {
+                            scrimWrap.animate().alpha(0f).setDuration(180).start();
+                            try {
+                                Field fq = findField(params.getClass(), "quote");
+                                Object qObj = fq != null ? fq.get(params) : null;
+                                if (qObj != null) {
+                                    try {
+                                        Field fps = findField(params.getClass(), "quoteStart");
+                                        Field fpe = findField(params.getClass(), "quoteEnd");
+                                        int qs = fps != null ? fps.getInt(params) : -1;
+                                        int qe = fpe != null ? fpe.getInt(params) : -1;
+                                        if (qs >= 0 && qe > qs) {
+                                            Field fs = findField(cReplyQuote, "start");
+                                            Field fe = findField(cReplyQuote, "end");
+                                            Field fout = findField(cReplyQuote, "outdated");
+                                            if (fs != null) fs.setInt(qObj, qs);
+                                            if (fe != null) fe.setInt(qObj, qe);
+                                            if (fout != null) fout.setBoolean(qObj, false);
+                                            Method mUpd = cReplyQuote.getDeclaredMethod("update");
+                                            mUpd.setAccessible(true);
+                                            mUpd.invoke(qObj);
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                    Method mGetText = cReplyQuote.getMethod("getText");
+                                    Object qtObj = mGetText.invoke(qObj);
+                                    String qt = qtObj != null ? qtObj.toString() : "";
+                                    if (!qt.trim().isEmpty()) {
+                                        String trimmed = qt.trim();
+                                        if (trimmed.length() > 1024) trimmed = trimmed.substring(0, 1024);
+                                        replyToItem = target;
+                                        replyQuoteText = trimmed;
+                                        String auth = target.isAnonymous ? anonDisplayName(target) : target.authorName;
+                                        replyBannerTitle.setText((isRu() ? "Ответ для " : "Reply to ") + auth);
+                                        replyBannerSub.setText("«" + trimmed + "»");
+                                        replyBanner.setVisibility(VISIBLE);
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            if (canShowKeyboard && inputEdit != null) {
+                                AndroidUtilities.runOnUIThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        inputEdit.requestFocus();
+                                        AndroidUtilities.showKeyboard(inputEdit);
+                                    }
+                                }, 50);
+                            }
+                        } else if ("onFullDismiss".equals(ev)) {
+                            params.attach(null);
+                            if (activeQuoteOverlay == pv) {
+                                activeQuoteOverlay = null;
+                                dismissQuoteOverlay = null;
+                            }
+                            ViewGroup p = (ViewGroup) scrimWrap.getParent();
+                            if (p != null) p.removeView(scrimWrap);
+                        }
+                        return null;
+                    }
+                };
+
+                final View preview = (View) cWallPreviewView.getConstructor(
+                        Context.class,
+                        org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory.class,
+                        org.telegram.messenger.MessagePreviewParams.class,
+                        Object.class,
+                        int.class,
+                        Object.class,
+                        int.class,
+                        boolean.class,
+                        InvocationHandler.class
+                ).newInstance(
+                        uiCtx,
+                        blurFactory,
+                        params,
+                        targetUser,
+                        Integer.valueOf(account),
+                        resDel,
+                        Integer.valueOf(0),
+                        Boolean.FALSE,
+                        cb
+                );
+                previewRef[0] = preview;
+                activeQuoteOverlay = preview;
+                dismissQuoteOverlay = new Runnable() {
+                    @Override
+                    public void run() {
+                        try { preview.getClass().getMethod("dismiss", boolean.class).invoke(preview, Boolean.TRUE); } catch (Throwable ignored) {}
+                    }
+                };
+                scrimWrap.addView(preview, LayoutHelper.createFrameMatchParent());
+                host.addView(scrimWrap, LayoutHelper.createFrameMatchParent());
+                scrimWrap.animate().alpha(1f).setDuration(180).start();
+            } catch (Throwable t) {
+                Log.e(TAG, "openReplyQuoteSheet error", t);
+            }
+        }
+
         private void clearReplyOrEdit() {
             replyToItem = null;
+            replyQuoteText = "";
             editingItem = null;
             replyBanner.setVisibility(GONE);
             if (wallEnterView != null) wallEnterView.setWallEditMode(false);
@@ -4030,6 +4501,10 @@ public class Main {
         }
 
         private void scrollToPostId(final long postId) {
+            scrollToPostId(postId, "");
+        }
+
+        private void scrollToPostId(final long postId, final String quoteText) {
             int targetIdx = -1;
             for (int i = 0; i < displayItems.size(); i++) {
                 WallItem it = displayItems.get(i);
@@ -4041,6 +4516,7 @@ public class Main {
             if (targetIdx < 0) return;
 
             highlightPostId = postId;
+            highlightQuoteText = quoteText != null ? quoteText.trim() : "";
             RecyclerView.LayoutManager lm = listView.getLayoutManager();
             if (lm instanceof LinearLayoutManager) {
                 final int idx = targetIdx;
@@ -4083,6 +4559,28 @@ public class Main {
                     WallItem it = displayItems.get(pos);
                     if (!it.isDateHeader && it.id == postId) {
                         highlightPostId = 0L;
+                        final String qTxt = highlightQuoteText;
+                        highlightQuoteText = "";
+                        if (qTxt != null && !qTxt.isEmpty() && ch instanceof WallItemRowLayout) {
+                            final ChatMessageCell cell = ((WallItemRowLayout) ch).getMessageCell();
+                            if (cell != null) {
+                                try {
+                                    if (cell.setHighlightedText(qTxt, true, -1, true)) {
+                                        cell.postDelayed(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                try {
+                                                    cell.setHighlightedText(null, true, -1, false);
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                        }, 5000L);
+                                        return;
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
                         animateRowHighlight(ch);
                         return;
                     }
@@ -4459,26 +4957,28 @@ public class Main {
             final boolean sendAnon = isAnonymous;
             final WallItem repSnap = replyToItem;
             final long repId = repSnap != null ? repSnap.id : 0L;
+            final String repQuote = (repSnap != null && replyQuoteText != null) ? replyQuoteText : "";
 
             inputEdit.setText("");
             if (editingItem == null) {
                 clearReplyOrEdit();
             } else {
                 replyToItem = null;
+                replyQuoteText = "";
             }
 
             if (scheduleDate > 0) {
-                sendSingleScheduledPost(pf, selfId, finalName, finalUsername, sendAnon, repId, scheduleDate);
+                sendSingleScheduledPost(pf, selfId, finalName, finalUsername, sendAnon, repId, repQuote, scheduleDate);
                 return;
             }
 
-            sendSingleWallPost(pf, selfId, finalName, finalUsername, sendAnon, repSnap, repId);
+            sendSingleWallPost(pf, selfId, finalName, finalUsername, sendAnon, repSnap, repId, repQuote);
         }
 
         private void sendSingleScheduledPost(
                 final ParsedFormatted part,
                 final long selfId, final String finalName, final String finalUsername,
-                final boolean sendAnon, final long repId, final int scheduleDate) {
+                final boolean sendAnon, final long repId, final String repQuote, final int scheduleDate) {
             netPool.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -4494,6 +4994,7 @@ public class Main {
                         body.put("is_anonymous", sendAnon);
                         body.put("schedule_date", scheduleDate);
                         if (repId > 0) body.put("reply_to_id", repId);
+                        if (repId > 0 && repQuote != null && !repQuote.isEmpty()) body.put("reply_quote", repQuote);
                         String raw = httpRequest("POST", SERVER_URL + "/api/wall/" + dialogId, body.toString(), selfId);
                         JSONObject res = new JSONObject(raw);
                         if (!res.optBoolean("ok", false)) {
@@ -4529,7 +5030,7 @@ public class Main {
         private void sendSingleWallPost(
                 final ParsedFormatted part,
                 final long selfId, final String finalName, final String finalUsername,
-                final boolean sendAnon, final WallItem repSnap, final long repId) {
+                final boolean sendAnon, final WallItem repSnap, final long repId, final String repQuote) {
             final WallItem pending = new WallItem();
             pending.id = nextTempPostId--;
             pending.stableId = -1000000000000L - nextLocalStableSeq.incrementAndGet();
@@ -4549,6 +5050,7 @@ public class Main {
                 String pv = repSnap.text != null ? repSnap.text.trim() : "";
                 if (pv.isEmpty() && repSnap.media != null) pv = "Sticker / GIF";
                 pending.replyPreview = pv;
+                pending.replyQuote = repQuote != null ? repQuote : "";
             }
             pending.msgObj = buildMessageObject(pending, dialogId, account);
 
@@ -4575,6 +5077,7 @@ public class Main {
                         body.put("entities", part.entities);
                         body.put("is_anonymous", sendAnon);
                         if (repId > 0) body.put("reply_to_id", repId);
+                        if (repId > 0 && repQuote != null && !repQuote.isEmpty()) body.put("reply_quote", repQuote);
                         String raw = httpRequest("POST", SERVER_URL + "/api/wall/" + dialogId, body.toString(), selfId);
                         JSONObject res = new JSONObject(raw);
                         if (!res.optBoolean("ok", false)) {
@@ -4851,12 +5354,14 @@ public class Main {
             final boolean sendAnon = isAnonymous;
             final WallItem repSnap = replyToItem;
             final long repId = repSnap != null ? repSnap.id : 0L;
+            final String repQuote = (repSnap != null && replyQuoteText != null) ? replyQuoteText : "";
 
             if (scheduleDate > 0) {
                 if (editingItem == null) {
                     clearReplyOrEdit();
                 } else {
                     replyToItem = null;
+                    replyQuoteText = "";
                 }
                 netPool.execute(new Runnable() {
                     @Override
@@ -4874,6 +5379,7 @@ public class Main {
                             body.put("is_anonymous", sendAnon);
                             body.put("schedule_date", scheduleDate);
                             if (repId > 0) body.put("reply_to_id", repId);
+                            if (repId > 0 && repQuote != null && !repQuote.isEmpty()) body.put("reply_quote", repQuote);
                             String raw = httpRequest("POST", SERVER_URL + "/api/wall/" + dialogId, body.toString(), selfId);
                             JSONObject res = new JSONObject(raw);
                             if (!res.optBoolean("ok", false)) {
@@ -4922,6 +5428,7 @@ public class Main {
                 String pv = repSnap.text != null ? repSnap.text.trim() : "";
                 if (pv.isEmpty() && repSnap.media != null) pv = "Sticker / GIF";
                 pending.replyPreview = pv;
+                pending.replyQuote = repQuote != null ? repQuote : "";
             }
             long mediaDocId = mediaObj != null ? mediaObj.optLong("doc_id", 0L) : 0L;
             if (mediaDocId != 0L) {
@@ -4936,6 +5443,7 @@ public class Main {
                 clearReplyOrEdit();
             } else {
                 replyToItem = null;
+                replyQuoteText = "";
             }
             items.add(0, pending);
             animatePostId = pending.id;
@@ -4960,6 +5468,7 @@ public class Main {
                         body.put("media", mediaObj);
                         body.put("is_anonymous", sendAnon);
                         if (repId > 0) body.put("reply_to_id", repId);
+                        if (repId > 0 && repQuote != null && !repQuote.isEmpty()) body.put("reply_quote", repQuote);
                         String raw = httpRequest("POST", SERVER_URL + "/api/wall/" + dialogId, body.toString(), selfId);
                         JSONObject res = new JSONObject(raw);
                         if (!res.optBoolean("ok", false)) {
@@ -8084,6 +8593,7 @@ public class Main {
                     public void run() {
                         editingItem = null;
                         replyToItem = item;
+                        replyQuoteText = "";
                         if (wallEnterView != null) wallEnterView.setWallEditMode(false);
                         replyBannerTitle.setText((isRu() ? "Ответ для " : "Reply to ") + item.authorName);
                         String pv = item.text != null ? item.text.trim() : "";
@@ -8969,7 +9479,20 @@ public class Main {
                                                 if (cmo != null) repId = cmo.getReplyMsgId();
                                             }
                                             if (repId > 0) {
-                                                scrollToPostId(repId);
+                                                String repQuote = "";
+                                                if (args[0] instanceof ChatMessageCell) {
+                                                    MessageObject cmo = ((ChatMessageCell) args[0]).getMessageObject();
+                                                    if (cmo != null) {
+                                                        int mid = cmo.getId();
+                                                        for (WallItem wi : items) {
+                                                            if (wi != null && wi.id == mid && wi.replyQuote != null && !wi.replyQuote.isEmpty()) {
+                                                                repQuote = wi.replyQuote;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                scrollToPostId(repId, repQuote);
                                             }
                                         } catch (Throwable ignored) {
                                         }
@@ -9028,6 +9551,9 @@ public class Main {
                                         } catch (Throwable ignored) {
                                         }
                                         return null;
+                                    }
+                                    if ("getTextSelectionHelper".equals(name)) {
+                                        return textSelectionHelper;
                                     }
                                     if ("doNotShowLoadingReply".equals(name) || "canPerformReply".equals(name)) {
                                         return Boolean.TRUE;
@@ -9635,6 +10161,7 @@ public class Main {
             wireSelectionFormatting();
             wireCaptionLimit();
             syncEmojiButtonTabState(false, false);
+            try { setWillNotDraw(true); } catch (Throwable ignored) {}
         }
 
         private void initLimitReflection() {
@@ -9775,7 +10302,7 @@ public class Main {
                     @Override
                     public boolean onCreateActionMode(ActionMode mode, Menu menu) {
                         try {
-                            ChatActivity.fillActionModeMenu(menu, null, false, true);
+                            ChatActivity.fillActionModeMenu(menu, null, true, true);
                         } catch (Throwable ignored) {
                         }
                         return true;
@@ -11282,6 +11809,16 @@ public class Main {
                         }
                     } catch (Throwable ignored) {
                     }
+                    if (item.replyQuote != null && !item.replyQuote.isEmpty()) {
+                        try {
+                            Field fQuote = findField(cTlReplyHeader, "quote");
+                            if (fQuote != null) fQuote.setBoolean(rh, true);
+                            Field fQuoteText = findField(cTlReplyHeader, "quote_text");
+                            if (fQuoteText != null) fQuoteText.set(rh, item.replyQuote);
+                            rFlags |= 64;
+                        } catch (Throwable ignored) {
+                        }
+                    }
                     if (fRFlags != null) fRFlags.setInt(rh, rFlags);
                     fMsgReplyTo.set(msg, rh);
                     flags |= 8; // MESSAGE_FLAG_REPLY
@@ -11322,7 +11859,9 @@ public class Main {
                         String rAuth = (item.replyAuthor != null && !item.replyAuthor.trim().isEmpty())
                                 ? item.replyAuthor.trim()
                                 : (isRu() ? "Сообщение" : "Message");
-                        String rPrev = item.replyPreview != null ? item.replyPreview : "";
+                        String rPrev = (item.replyQuote != null && !item.replyQuote.isEmpty())
+                                ? item.replyQuote
+                                : (item.replyPreview != null ? item.replyPreview : "");
                         mo.customReplyName = rAuth;
                         Object repMsg = cTlMessage.getDeclaredConstructor().newInstance();
                         fMsgId.setInt(repMsg, (int) item.replyToId);
@@ -12386,6 +12925,227 @@ public class Main {
                     httpRequest("POST", SERVER_URL + "/api/wall/settings", body.toString(), selfId);
                 } catch (Throwable ignored) {
                 }
+            }
+        });
+    }
+
+    public static void openAntispamLimitDialog() {
+        AndroidUtilities.runOnUIThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    BaseFragment frag = LaunchActivity.getLastFragment();
+                    if (frag == null || frag.getParentActivity() == null) return;
+                    final Context ctx = frag.getParentActivity();
+                    final Theme.ResourcesProvider rp = frag.getResourceProvider();
+                    final boolean ru = isRu();
+                    final long selfId = getClientUserId();
+                    final int textColor = themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
+                    final int subColor = themeColor(Theme.key_dialogTextGray3, 0xFF8E99A4);
+                    final int accentColor = themeColor(Theme.key_featuredStickers_addButton, 0xFF4EA4F6);
+                    final int btnText = themeColor(Theme.key_featuredStickers_buttonText, 0xFFFFFFFF);
+
+                    final BottomSheet sheet = new BottomSheet(ctx, false, rp);
+                    sheet.setApplyBottomPadding(false);
+                    LinearLayout col = new LinearLayout(ctx);
+                    col.setOrientation(LinearLayout.VERTICAL);
+
+                    TextView title = new TextView(ctx);
+                    title.setText(ru ? "Лимит одинаковых подряд" : "Max consecutive duplicates");
+                    title.setTextColor(textColor);
+                    title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
+                    title.setTypeface(AndroidUtilities.bold());
+                    col.addView(title, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 16, 22, 4));
+
+                    TextView sub = new TextView(ctx);
+                    sub.setText(ru ? "Выберите ползунком (2–20) или введите вручную (2–50):" : "Choose with slider (2–20) or enter manually (2–50):");
+                    sub.setTextColor(subColor);
+                    sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+                    col.addView(sub, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 0, 22, 12));
+
+                    final EditText et = new EditText(ctx);
+                    et.setInputType(InputType.TYPE_CLASS_NUMBER);
+                    et.setText("2");
+                    et.setTextColor(textColor);
+                    et.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+                    et.setGravity(Gravity.CENTER_HORIZONTAL);
+                    col.addView(et, LayoutHelper.createLinear(-1, -2, 22, 0, 22, 8));
+
+                    final android.widget.SeekBar sb = new android.widget.SeekBar(ctx);
+                    sb.setMax(18);
+                    sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                        @Override
+                        public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                            if (fromUser) {
+                                String s = String.valueOf(progress + 2);
+                                et.setText(s);
+                                et.setSelection(s.length());
+                            }
+                        }
+                        @Override public void onStartTrackingTouch(android.widget.SeekBar seekBar) {}
+                        @Override public void onStopTrackingTouch(android.widget.SeekBar seekBar) {}
+                    });
+                    col.addView(sb, LayoutHelper.createLinear(-1, -2, 22, 4, 22, 16));
+
+                    TextView saveBtn = new TextView(ctx);
+                    saveBtn.setText(ru ? "Сохранить" : "Save");
+                    saveBtn.setTextColor(btnText);
+                    saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                    saveBtn.setTypeface(AndroidUtilities.bold());
+                    saveBtn.setGravity(Gravity.CENTER);
+                    saveBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(8), accentColor, accentColor));
+                    saveBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            int val = 2;
+                            try { val = Integer.parseInt(et.getText().toString().trim()); } catch (Throwable ignored) {}
+                            final int finalVal = Math.max(2, Math.min(50, val));
+                            sheet.dismiss();
+                            if (selfId > 0) {
+                                netPool.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            JSONObject body = new JSONObject();
+                                            body.put("user_id", selfId);
+                                            body.put("antispam_max_count", finalVal);
+                                            httpRequest("POST", SERVER_URL + "/api/wall/settings", body.toString(), selfId);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    col.addView(saveBtn, LayoutHelper.createLinear(-1, 48, 16, 0, 16, 16));
+
+                    if (selfId > 0) {
+                        netPool.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    String raw = httpRequest("GET", SERVER_URL + "/api/wall/settings?user_id=" + selfId, null, selfId);
+                                    JSONObject res = new JSONObject(raw);
+                                    if (res.optBoolean("ok", false)) {
+                                        final int mc = Math.max(2, Math.min(50, res.optInt("antispam_max_count", 2)));
+                                        AndroidUtilities.runOnUIThread(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                String s = String.valueOf(mc);
+                                                et.setText(s);
+                                                et.setSelection(s.length());
+                                                sb.setProgress(Math.max(0, Math.min(18, mc - 2)));
+                                            }
+                                        });
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                        });
+                    }
+                    sheet.setCustomView(col);
+                    sheet.show();
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    public static void openAntispamWindowDialog() {
+        AndroidUtilities.runOnUIThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    BaseFragment frag = LaunchActivity.getLastFragment();
+                    if (frag == null || frag.getParentActivity() == null) return;
+                    final Context ctx = frag.getParentActivity();
+                    final Theme.ResourcesProvider rp = frag.getResourceProvider();
+                    final boolean ru = isRu();
+                    final long selfId = getClientUserId();
+                    final int textColor = themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
+                    final int subColor = themeColor(Theme.key_dialogTextGray3, 0xFF8E99A4);
+                    final int accentColor = themeColor(Theme.key_featuredStickers_addButton, 0xFF4EA4F6);
+                    final int btnText = themeColor(Theme.key_featuredStickers_buttonText, 0xFFFFFFFF);
+
+                    final BottomSheet sheet = new BottomSheet(ctx, false, rp);
+                    sheet.setApplyBottomPadding(false);
+                    LinearLayout col = new LinearLayout(ctx);
+                    col.setOrientation(LinearLayout.VERTICAL);
+
+                    TextView title = new TextView(ctx);
+                    title.setText(ru ? "Окно времени (КД)" : "Time window (cooldown)");
+                    title.setTextColor(textColor);
+                    title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
+                    title.setTypeface(AndroidUtilities.bold());
+                    col.addView(title, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 16, 22, 4));
+
+                    TextView sub = new TextView(ctx);
+                    sub.setText(ru ? "Введите в минутах (напр. 60 = 1 час, 1440 = 24 часа, 0 = без КД):" : "Enter in minutes (e.g. 60 = 1h, 1440 = 24h, 0 = no limit):");
+                    sub.setTextColor(subColor);
+                    sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+                    col.addView(sub, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 0, 22, 12));
+
+                    final EditText et = new EditText(ctx);
+                    et.setInputType(InputType.TYPE_CLASS_NUMBER);
+                    et.setText("60");
+                    et.setTextColor(textColor);
+                    et.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+                    et.setGravity(Gravity.CENTER_HORIZONTAL);
+                    col.addView(et, LayoutHelper.createLinear(-1, -2, 22, 0, 22, 16));
+
+                    TextView saveBtn = new TextView(ctx);
+                    saveBtn.setText(ru ? "Сохранить" : "Save");
+                    saveBtn.setTextColor(btnText);
+                    saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                    saveBtn.setTypeface(AndroidUtilities.bold());
+                    saveBtn.setGravity(Gravity.CENTER);
+                    saveBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(8), accentColor, accentColor));
+                    saveBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            int mins = 60;
+                            try { mins = Integer.parseInt(et.getText().toString().trim()); } catch (Throwable ignored) {}
+                            final int finalSec = Math.max(0, Math.min(10080, mins)) * 60;
+                            sheet.dismiss();
+                            if (selfId > 0) {
+                                netPool.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            JSONObject body = new JSONObject();
+                                            body.put("user_id", selfId);
+                                            body.put("antispam_window_sec", finalSec);
+                                            httpRequest("POST", SERVER_URL + "/api/wall/settings", body.toString(), selfId);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    col.addView(saveBtn, LayoutHelper.createLinear(-1, 48, 16, 0, 16, 16));
+
+                    if (selfId > 0) {
+                        netPool.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    String raw = httpRequest("GET", SERVER_URL + "/api/wall/settings?user_id=" + selfId, null, selfId);
+                                    JSONObject res = new JSONObject(raw);
+                                    if (res.optBoolean("ok", false)) {
+                                        final int ws = Math.max(0, Math.min(604800, res.optInt("antispam_window_sec", 3600)));
+                                        AndroidUtilities.runOnUIThread(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                String s = String.valueOf(ws / 60);
+                                                et.setText(s);
+                                                et.setSelection(s.length());
+                                            }
+                                        });
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                        });
+                    }
+                    sheet.setCustomView(col);
+                    sheet.show();
+                } catch (Throwable ignored) {}
             }
         });
     }
@@ -15121,7 +15881,11 @@ public class Main {
                                     }
                                 }
                                 resolvingHashDocs.remove(cacheKey);
-                                if (ok) notifyHashDocumentsResolved(account);
+                                if (ok) {
+                                    notifyHashDocumentsResolved(account);
+                                } else if ("gif".equals(media.optString("type", ""))) {
+                                    scheduleGifServerFallback(account, media, cacheKey);
+                                }
                             }
                             return null;
                         }
@@ -15130,7 +15894,169 @@ public class Main {
             send.invoke(conn, req, delegate);
         } catch (Throwable t) {
             resolvingHashDocs.remove(cacheKey);
+            if ("gif".equals(media.optString("type", ""))) {
+                scheduleGifServerFallback(account, media, cacheKey);
+            }
         }
+    }
+
+    private static boolean isLiquidGlassEnabled() {
+        try {
+            Field f = Class.forName("org.telegram.messenger.LiteMode").getField("FLAG_LIQUID_GLASS");
+            int flag = f.getInt(null);
+            Method m = Class.forName("org.telegram.messenger.LiteMode").getMethod("isEnabled", int.class);
+            return Boolean.TRUE.equals(m.invoke(null, Integer.valueOf(flag)));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static android.graphics.drawable.Drawable createComposerGlassDrawable(
+            View targetView, BaseFragment frag, Theme.ResourcesProvider rp) {
+        if (targetView == null || frag == null) return null;
+        try {
+            Method mGetGlass = null;
+            Class<?> cls = frag.getClass();
+            while (cls != null && cls != Object.class) {
+                try {
+                    mGetGlass = cls.getDeclaredMethod("getBaseSimpleGlass");
+                    mGetGlass.setAccessible(true);
+                    break;
+                } catch (NoSuchMethodException ignored) {
+                    cls = cls.getSuperclass();
+                }
+            }
+            if (mGetGlass == null) return null;
+            Object simpleGlass = mGetGlass.invoke(frag);
+            if (simpleGlass == null) return null;
+            Field fFactory = findField(simpleGlass.getClass(), "factory");
+            if (fFactory == null) return null;
+            Object factory = fFactory.get(simpleGlass);
+            if (factory == null) return null;
+            Class<?> cProviderBase = Class.forName("org.telegram.ui.Components.blur3.drawable.color.BlurredBackgroundColorProvider");
+            Class<?> cProvider = Class.forName("org.telegram.ui.Components.blur3.drawable.color.BlurredBackgroundColorProviderThemed");
+            Object colorProvider = cProvider.getConstructor(Theme.ResourcesProvider.class, int.class)
+                    .newInstance(rp, Integer.valueOf(Theme.key_chat_messagePanelBackground));
+            Method mCreate = factory.getClass().getMethod("create", View.class, cProviderBase);
+            Object drawable = mCreate.invoke(factory, targetView, colorProvider);
+            if (!(drawable instanceof android.graphics.drawable.Drawable)) return null;
+            try {
+                drawable.getClass().getMethod("setRadius", float.class).invoke(drawable, Float.valueOf(dp(24)));
+            } catch (Throwable ignored) {
+            }
+            try {
+                drawable.getClass().getMethod("setPadding", int.class).invoke(drawable, Integer.valueOf(0));
+            } catch (Throwable ignored) {
+            }
+            return (android.graphics.drawable.Drawable) drawable;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String sha256Base64ToHex(String b64) {
+        if (b64 == null || b64.isEmpty()) return "";
+        try {
+            byte[] raw;
+            try { raw = Base64.decode(b64, Base64.DEFAULT); }
+            catch (Throwable t) { raw = Base64.decode(b64, Base64.NO_WRAP); }
+            if (raw == null || raw.length != 32) return "";
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : raw) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static void uploadGifToServer(int account, File file) {
+        if (file == null || !file.exists() || file.length() <= 12L || file.length() > 5L * 1024L * 1024L) return;
+        long selfId = getClientUserId(account);
+        if (selfId <= 0) return;
+        String at = getAuthToken(selfId);
+        if (at.isEmpty()) return;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(SERVER_URL + "/api/wall/gif").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(20000);
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(file.length());
+            conn.setRequestProperty("X-User-Id", String.valueOf(selfId));
+            conn.setRequestProperty("X-Auth-Token", at);
+            conn.setRequestProperty("Content-Type", "application/octet-stream");
+            byte[] buf = new byte[16384];
+            try (OutputStream os = conn.getOutputStream(); FileInputStream fis = new FileInputStream(file)) {
+                int r;
+                while ((r = fis.read(buf)) > 0) {
+                    os.write(buf, 0, r);
+                }
+            }
+            conn.getResponseCode();
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static void scheduleGifServerFallback(final int account, final JSONObject media, final String cacheKey) {
+        if (media == null) return;
+        final String shaHex = sha256Base64ToHex(media.optString("sha256_b64", ""));
+        if (shaHex.isEmpty()) return;
+        if (!resolvingHashDocs.add("srv:" + cacheKey)) return;
+        netPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    Object synthMedia = buildTlMediaDocument(media, account);
+                    if (synthMedia == null) return;
+                    Field fdoc = findField(synthMedia.getClass(), "document");
+                    Object doc = fdoc != null ? fdoc.get(synthMedia) : null;
+                    if (!(doc instanceof TLObject)) return;
+                    File target = FileLoader.getInstance(account).getPathToAttach((TLObject) doc, true);
+                    if (target == null) {
+                        target = FileLoader.getInstance(account).getPathToAttach((TLObject) doc, false);
+                    }
+                    if (target == null) return;
+                    if (!target.exists() || target.length() <= 12L) {
+                        File parent = target.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        conn = (HttpURLConnection) new URL(SERVER_URL + "/api/wall/gif/" + shaHex).openConnection();
+                        conn.setRequestMethod("GET");
+                        conn.setConnectTimeout(10000);
+                        conn.setReadTimeout(20000);
+                        int code = conn.getResponseCode();
+                        if (code != 200) return;
+                        File tmp = new File(target.getAbsolutePath() + ".ewtmp");
+                        try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
+                            byte[] buf = new byte[16384];
+                            int r;
+                            while ((r = is.read(buf)) > 0) {
+                                fos.write(buf, 0, r);
+                            }
+                        }
+                        if (!tmp.exists() || tmp.length() <= 12L || !tmp.renameTo(target)) {
+                            tmp.delete();
+                            return;
+                        }
+                    }
+                    Field flp = findField(doc.getClass(), "localPath");
+                    if (flp != null) flp.set(doc, target.getAbsolutePath());
+                    resolvedHashDocs.put(cacheKey, doc);
+                    resolvedHashDocsAtMs.put(cacheKey, Long.valueOf(SystemClock.elapsedRealtime()));
+                    notifyHashDocumentsResolved(account);
+                } catch (Throwable ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                    resolvingHashDocs.remove("srv:" + cacheKey);
+                }
+            }
+        });
     }
 
     private static void notifyHashDocumentsResolved(final int account) {
@@ -15172,7 +16098,7 @@ public class Main {
         if (media == null) return;
         String type = media.optString("type", "");
         if (!"gif".equals(type) && !"sticker".equals(type)) return;
-        if (!media.optString("sha256_b64", "").isEmpty()) return;
+        if (!"gif".equals(type) && !media.optString("sha256_b64", "").isEmpty()) return;
         try {
             Object doc = pendingShareDocs.get(Long.valueOf(media.optLong("id", 0L)));
             if (doc == null) doc = findFreshDocument(account, media);
@@ -15197,6 +16123,9 @@ public class Main {
             if (!sha.isEmpty()) {
                 media.put("sha256_b64", sha);
                 if (media.optLong("size", 0L) <= 0L) media.put("size", cache.length());
+            }
+            if ("gif".equals(type)) {
+                uploadGifToServer(account, cache);
             }
         } catch (Throwable ignored) {
         }

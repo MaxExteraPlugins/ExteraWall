@@ -25,7 +25,7 @@ __id__ = "ExteraWall"
 __name__ = "ExteraWall"
 __description__ = "[EN]: Message wall in your profile, just like good old Telegram. Open the Wall tab in any profile; authorize in plugin settings to post and react.\n\n[RU]: Стена сообщений в профиле, как в старом добром Telegram. Откройте вкладку «Стена» в любом профиле; для отправки записей и реакций авторизуйтесь в настройках плагина."
 __author__ = "@ExteraWall"
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 __min_version__ = "12.10.6"
 __icon__ = "MaxExteraPluginsStickers/37"
 
@@ -182,6 +182,18 @@ class _DexLoader:
             self.load()
         if "setAntispamMode" in self._methods:
             self._methods["setAntispamMode"].invoke(None, mode)
+
+    def open_antispam_limit_dialog(self):
+        if not self.loaded:
+            self.load()
+        if "openAntispamLimitDialog" in self._methods:
+            self._methods["openAntispamLimitDialog"].invoke(None)
+
+    def open_antispam_window_dialog(self):
+        if not self.loaded:
+            self.load()
+        if "openAntispamWindowDialog" in self._methods:
+            self._methods["openAntispamWindowDialog"].invoke(None)
 
     def set_analytics_enabled(self, enabled: bool):
         if not self.loaded:
@@ -403,6 +415,18 @@ class ExteraWall(BasePlugin):
         except Exception as e:
             self.log(f"ExteraWall set_antispam_mode error: {e}")
 
+    def _on_antispam_limit_click(self, _view):
+        try:
+            self._dex.open_antispam_limit_dialog()
+        except Exception as e:
+            self.log(f"ExteraWall open_antispam_limit_dialog error: {e}")
+
+    def _on_antispam_window_click(self, _view):
+        try:
+            self._dex.open_antispam_window_dialog()
+        except Exception as e:
+            self.log(f"ExteraWall open_antispam_window_dialog error: {e}")
+
     def _on_analytics_change(self, enabled):
         try:
             self._dex.set_analytics_enabled(bool(enabled))
@@ -562,6 +586,48 @@ class ExteraWall(BasePlugin):
             ),
         )
 
+    def _antispam_page(self):
+        ru = _is_ru()
+        return self._rows(
+            self._row(Header, text="Антиспам" if ru else "Anti-spam"),
+            self._row(
+                Selector,
+                key="antispam_mode",
+                text="Режим" if ru else "Mode",
+                default=0,
+                items=["Выкл", "Удалять все подряд", "Оставлять только первое"] if ru else ["Off", "Delete all", "Keep first only"],
+                icon="msg_delete",
+                link_alias="antispam_mode",
+                on_change=self._on_antispam_mode_change,
+            ),
+            self._row(Divider),
+            self._row(Header, text="Ограничения" if ru else "Limits"),
+            self._row(
+                Text,
+                text="Лимит одинаковых подряд" if ru else "Max consecutive duplicates",
+                subtext="Сколько одинаковых постов подряд считать спамом (2–50)" if ru else "How many identical consecutive posts trigger anti-spam (2–50)",
+                icon="msg_stats",
+                link_alias="antispam_limit",
+                on_click=self._on_antispam_limit_click,
+            ),
+            self._row(
+                Text,
+                text="Окно времени (КД)" if ru else "Time window (cooldown)",
+                subtext="Период, за который считаются одинаковые подряд" if ru else "Time window for counting consecutive duplicates",
+                icon="msg_contacts_time",
+                link_alias="antispam_window",
+                on_click=self._on_antispam_window_click,
+            ),
+            self._row(
+                Divider,
+                text=(
+                    "Например, при лимите 5 и КД 60 мин: 5 одинаковых сообщений подряд за 1 час сработают как спам, а за 24 часа — пройдут."
+                    if ru
+                    else "For example, with limit 5 and 60 min window: 5 consecutive identical posts in 1 hour trigger anti-spam, while 5 over 24 hours are allowed."
+                ),
+            ),
+        )
+
     def _about_page(self):
         ru = _is_ru()
         return self._rows(
@@ -709,14 +775,12 @@ class ExteraWall(BasePlugin):
                     create_sub_fragment=lambda: self._filters_page(),
                 ),
                 self._row(
-                    Selector,
-                    key="antispam_mode",
-                    text="Антиспам (дубли)" if ru else "Anti-spam (duplicates)",
-                    default=0,
-                    items=["Выкл", "Удалять все подряд", "Оставлять только первое"] if ru else ["Off", "Delete all", "Keep first only"],
+                    Text,
+                    text="Антиспам" if ru else "Anti-spam",
+                    subtext="Защита от одинаковых сообщений подряд" if ru else "Protection against consecutive duplicate posts",
                     icon="msg_delete",
-                    link_alias="antispam_mode",
-                    on_change=self._on_antispam_mode_change,
+                    link_alias="antispam",
+                    create_sub_fragment=lambda: self._antispam_page(),
                 ),
                 self._row(Divider),
                 self._row(Header, text="Управление" if ru else "Management"),
