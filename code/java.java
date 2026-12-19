@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.text.Editable;
 import android.text.Spannable;
@@ -29,7 +30,9 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
@@ -43,6 +46,7 @@ import android.util.SparseIntArray;
 import android.util.TypedValue;
 import android.view.ActionMode;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -138,6 +142,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
@@ -147,9 +152,29 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 public class Main {
-    public static final int VERSION_CODE = 16;
-    public static final String PLUGIN_VERSION = "1.1.0";
+    public static final int VERSION_CODE = 23;
+    public static final String PLUGIN_VERSION = "1.2.2";
     public static final int WALL_API_VERSION = 1;
+    private static volatile boolean unloaded = false;
+    private static volatile boolean hasWallMessages = false;
+    private static volatile Method mGetTransitionParams = null;
+    private static volatile boolean mGetTransitionParamsResolved = false;
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, java.util.concurrent.ConcurrentHashMap<String, Object>> FIELD_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Object NO_FIELD = new Object();
+
+    private static Object getCellTransitionParams(ChatMessageCell cell) {
+        if (cell == null) return null;
+        try {
+            if (!mGetTransitionParamsResolved) {
+                mGetTransitionParamsResolved = true;
+                mGetTransitionParams = ChatMessageCell.class.getMethod("getTransitionParams");
+            }
+            return mGetTransitionParams != null ? mGetTransitionParams.invoke(cell) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
     public static final int WALL_MAX_POST_LEN = 1024;
     private static final String CRASH_FILE_NAME = "exterawall_pending_crash.json";
     private static volatile boolean crashHandlerInstalled = false;
@@ -178,25 +203,62 @@ public class Main {
     private static volatile boolean settingsBannerSynced = false;
 
     private static final List<XC_MethodHook.Unhook> hooks = new ArrayList<>();
-    private static final WeakHashMap<SharedMediaLayout, WallLayout> layouts = new WeakHashMap<>();
-    private static final WeakHashMap<SharedMediaLayout, Boolean> initialSelected = new WeakHashMap<>();
+    private static final Map<SharedMediaLayout, WeakReference<WallLayout>> layouts = Collections.synchronizedMap(new WeakHashMap<SharedMediaLayout, WeakReference<WallLayout>>());
+    private static final Map<SharedMediaLayout, Boolean> initialSelected = Collections.synchronizedMap(new WeakHashMap<SharedMediaLayout, Boolean>());
     private static volatile WeakReference<org.telegram.ui.ActionBar.ActionBarPopupWindow> activePostActionsPopup;
     private static volatile WeakReference<org.telegram.ui.Components.ReactionsContainerLayout> activePostActionsRcl;
-    private static final WeakHashMap<MessageObject, Boolean> wallMessages = new WeakHashMap<>();
-    private static final WeakHashMap<MessageObject, Long> wallMessageOwners = new WeakHashMap<>();
-    private static final WeakHashMap<MessageObject, Boolean> anonymousWallMessages = new WeakHashMap<>();
-    private static final WeakHashMap<RecyclerView, Boolean> wallScopedRecyclerViews = new WeakHashMap<>();
+    private static final Map<MessageObject, Boolean> wallMessages = Collections.synchronizedMap(new WeakHashMap<MessageObject, Boolean>());
+    private static final Map<MessageObject, Long> wallMessageOwners = Collections.synchronizedMap(new WeakHashMap<MessageObject, Long>());
+    private static final Map<MessageObject, Boolean> anonymousWallMessages = Collections.synchronizedMap(new WeakHashMap<MessageObject, Boolean>());
+    private static final Map<RecyclerView, Boolean> wallScopedRecyclerViews = Collections.synchronizedMap(new WeakHashMap<RecyclerView, Boolean>());
+
+    private static WallLayout getLayout(SharedMediaLayout sml) {
+        if (sml == null) return null;
+        WeakReference<WallLayout> ref = layouts.get(sml);
+        return ref != null ? ref.get() : null;
+    }
+
+    private static void putLayout(SharedMediaLayout sml, WallLayout wl) {
+        if (sml != null && wl != null) {
+            layouts.put(sml, new WeakReference<>(wl));
+        }
+    }
+
+    private static WallLayout removeLayout(SharedMediaLayout sml) {
+        if (sml == null) return null;
+        WeakReference<WallLayout> ref = layouts.remove(sml);
+        return ref != null ? ref.get() : null;
+    }
+
+    private static boolean hasLayout(SharedMediaLayout sml) {
+        return getLayout(sml) != null;
+    }
+
+    private static List<WallLayout> snapshotLayouts() {
+        List<WallLayout> out = new ArrayList<>();
+        synchronized (layouts) {
+            for (WeakReference<WallLayout> ref : layouts.values()) {
+                WallLayout wl = ref != null ? ref.get() : null;
+                if (wl != null) out.add(wl);
+            }
+        }
+        return out;
+    }
     private static final java.util.concurrent.CopyOnWriteArrayList<Object> wallCallbacks = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static final Set<Class<?>> hookedDelegateClasses = new HashSet<>();
-    private static final ExecutorService netPool = Executors.newCachedThreadPool();
+    private static final ExecutorService netPool = Executors.newFixedThreadPool(6);
     private static final java.util.concurrent.ConcurrentHashMap<String, String> memWallCache = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ConcurrentHashMap<Long, Boolean> specialAccessCache = new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile boolean specialRefreshPending = false;
+    private static volatile String lastSettingsJson = "";
+    private static volatile long lastSettingsJsonUid = 0L;
+    private static volatile long lastSettingsJsonMs = 0L;
 
     // Documents resolved for the current account via messages.getDocumentByHash (sha256 -> fresh file_reference).
     // Cross-account wall media cannot reuse the sender's file_reference: it is account-bound and expires.
     private static final java.util.concurrent.ConcurrentHashMap<String, Object> resolvedHashDocs = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ConcurrentHashMap<String, Long> resolvedHashDocsAtMs = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> missingGifCacheMs = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ConcurrentHashMap<String, Integer> gifFailedRetryCount = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Set<String> resolvingHashDocs = Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
     private static volatile Boolean cachedWhitelistCooldown = null;
@@ -243,6 +305,7 @@ public class Main {
 
     public static void load() {
         unload();
+        unloaded = false;
         loadCachedServerUrl();
         refreshServerUrlFromGithub(false);
         initMessageReflection();
@@ -320,12 +383,20 @@ public class Main {
         try {
             hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "updateTabs", updateTabsHook));
             hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "switchToCurrentSelectedMode", switchToCurrentSelectedModeHook));
-            hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "checkLoadMoreScroll", switchToCurrentSelectedModeHook));
+            hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "checkLoadMoreScroll", checkLoadMoreScrollHook));
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "loadFromStart", loadFromStartHook));
+            } catch (Throwable ignored) {
+            }
             hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "getCurrentListView", getCurrentListViewHook));
             hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "setPagesInsets", insetsHook));
             hooks.addAll(XposedBridge.hookAllMethods(ScrollSlidingTextTabStrip.class, "getNextPageId", getNextPageIdHook));
             hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "updateSelectedMediaTabText", updateCounterHook));
             hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "updateRowsIds", updateRowsIdsHook));
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "onFragmentDestroy", profileDestroyHook));
+            } catch (Throwable ignored) {
+            }
             try {
                 hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "updateProfileData", updateProfileDataHook));
             } catch (Throwable ignored) {
@@ -345,7 +416,6 @@ public class Main {
             hooks.addAll(XposedBridge.hookAllMethods(RecyclerView.class, "dispatchLayout", dispatchLayoutHook));
             hooks.addAll(XposedBridge.hookAllMethods(LinearLayoutManager.class, "scrollToPositionWithOffset", scrollToPosHook));
             hooks.addAll(XposedBridge.hookAllMethods(RecyclerView.class, "requestChildRectangleOnScreen", profileRectScrollGuardHook));
-            hooks.addAll(XposedBridge.hookAllMethods(RecyclerView.class, "requestChildRectangleOnScreen", profileChildFocusGuardHook));
             try {
                 Class<?> cFrc = Class.forName("org.telegram.messenger.FileRefController");
                 hooks.addAll(XposedBridge.hookAllMethods(cFrc, "requestReference", new XC_MethodHook() {
@@ -362,18 +432,29 @@ public class Main {
             } catch (Throwable ignored) {
             }
             try {
-                hooks.addAll(XposedBridge.hookAllMethods(DownloadController.class, "onDownloadStart", new XC_MethodHook() {
+                XC_MethodHook wallDownloadBlockHook = new XC_MethodHook() {
                     @Override
                     public void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof MessageObject
-                                    && wallMessages.containsKey(param.args[0])) {
-                                param.setResult(null);
+                            if (!hasWallMessages || param.args == null) return;
+                            for (Object a : param.args) {
+                                if (a instanceof MessageObject && wallMessages.containsKey(a)) {
+                                    param.setResult(null);
+                                    return;
+                                }
                             }
                         } catch (Throwable ignored) {
                         }
                     }
-                }));
+                };
+                try {
+                    hooks.addAll(XposedBridge.hookAllMethods(DownloadController.class, "onDownloadStart", wallDownloadBlockHook));
+                } catch (Throwable ignored) {
+                }
+                try {
+                    hooks.addAll(XposedBridge.hookAllMethods(DownloadController.class, "startDownloadFile", wallDownloadBlockHook));
+                } catch (Throwable ignored) {
+                }
                 hooks.addAll(XposedBridge.hookAllMethods(DownloadController.class, "onDownloadFail", new XC_MethodHook() {
                     @Override
                     public void beforeHookedMethod(MethodHookParam param) {
@@ -411,7 +492,7 @@ public class Main {
                     public void afterHookedMethod(MethodHookParam param) {
                         try {
                             if (!(param.thisObject instanceof SharedMediaLayout)) return;
-                            WallLayout wl = layouts.get((SharedMediaLayout) param.thisObject);
+                            WallLayout wl = getLayout((SharedMediaLayout) param.thisObject);
                             if (wl != null) wl.updateColors();
                         } catch (Throwable ignored) {
                         }
@@ -419,18 +500,27 @@ public class Main {
                 }));
             } catch (Throwable ignored) {
             }
-            try {
-                hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "updateColors", new XC_MethodHook() {
-                    @Override
-                    public void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            if (!(param.thisObject instanceof BaseFragment)) return;
-                            WallLayout wl = getWallLayoutForFragment((BaseFragment) param.thisObject);
-                            if (wl != null) wl.updateColors();
-                        } catch (Throwable ignored) {
-                        }
+            XC_MethodHook profileColorsHook = new XC_MethodHook() {
+                @Override
+                public void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (!(param.thisObject instanceof BaseFragment)) return;
+                        WallLayout wl = getWallLayoutForFragment((BaseFragment) param.thisObject);
+                        if (wl != null) wl.updateColors();
+                    } catch (Throwable ignored) {
                     }
-                }));
+                }
+            };
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "updateColors", profileColorsHook));
+            } catch (Throwable ignored) {
+            }
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "onThemeColorsChanged", profileColorsHook));
+            } catch (Throwable ignored) {
+            }
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(ProfileActivity.class, "applyProfileHeaderColors", profileColorsHook));
             } catch (Throwable ignored) {
             }
             try {
@@ -453,6 +543,7 @@ public class Main {
             hooks.addAll(XposedBridge.hookAllMethods(MessageObject.class, "isOutOwner", new XC_MethodHook() {
                 @Override
                 public void afterHookedMethod(MethodHookParam param) {
+                    if (!hasWallMessages || wallMessages.isEmpty()) return;
                     if (wallMessages.containsKey(param.thisObject)) {
                         param.setResult(Boolean.FALSE);
                     }
@@ -647,6 +738,9 @@ public class Main {
     }
 
     public static void unload() {
+        unloaded = true;
+        authPolling = false;
+        hasWallMessages = false;
         for (XC_MethodHook.Unhook u : hooks) {
             try {
                 if (u != null) u.unhook();
@@ -654,21 +748,26 @@ public class Main {
             }
         }
         hooks.clear();
-        for (SharedMediaLayout sml : new ArrayList<>(layouts.keySet())) {
-            try {
-                if (sml != null && sml.scrollSlidingTextTabStrip != null) {
-                    unwrapDelegate(sml.scrollSlidingTextTabStrip);
-                }
-                WallLayout wl = layouts.get(sml);
-                if (wl != null && wl.getParent() instanceof ViewGroup) {
-                    ((ViewGroup) wl.getParent()).removeView(wl);
-                }
-                showMediaPages(sml);
-                if (sml != null) sml.disableScroll(false);
-            } catch (Throwable ignored) {
+        final List<SharedMediaLayout> smlSnapshot;
+        final List<WallLayout> wallSnapshot;
+        synchronized (layouts) {
+            smlSnapshot = new ArrayList<>(layouts.keySet());
+            wallSnapshot = new ArrayList<>(smlSnapshot.size());
+            for (SharedMediaLayout s : smlSnapshot) {
+                wallSnapshot.add(getLayout(s));
             }
         }
+        final WeakReference<AlertDialog> authDlgRef = activeAuthDialog;
+        final WeakReference<AlertDialog> rulesDlgRef = activeRulesDialog;
+        activeAuthDialog = null;
+        activeRulesDialog = null;
+        pendingAfterRules = null;
+        activeProfileLayoutManager = null;
+        activeProfileListView = null;
+        settingsBannerBitmap = null;
+        settingsBannerSynced = false;
         layouts.clear();
+        openWalls.clear();
         wallMessages.clear();
         wallMessageOwners.clear();
         anonymousWallMessages.clear();
@@ -676,6 +775,51 @@ public class Main {
         wallCallbacks.clear();
         initialSelected.clear();
         hookedDelegateClasses.clear();
+        Runnable uiCleanup = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    dismissActivePostActionsPopup();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    AlertDialog d = authDlgRef != null ? authDlgRef.get() : null;
+                    if (d != null && d.isShowing()) d.dismiss();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    AlertDialog d = rulesDlgRef != null ? rulesDlgRef.get() : null;
+                    if (d != null && d.isShowing()) d.dismiss();
+                } catch (Throwable ignored) {
+                }
+                for (int i = 0; i < smlSnapshot.size(); i++) {
+                    SharedMediaLayout sml = smlSnapshot.get(i);
+                    WallLayout wl = i < wallSnapshot.size() ? wallSnapshot.get(i) : null;
+                    try {
+                        if (sml != null && sml.scrollSlidingTextTabStrip != null) {
+                            unwrapDelegate(sml.scrollSlidingTextTabStrip);
+                        }
+                        if (sml != null) {
+                            unwrapSharedMediaSearch(sml);
+                        }
+                        if (wl != null) {
+                            wl.destroyWall();
+                            if (wl.getParent() instanceof ViewGroup) {
+                                ((ViewGroup) wl.getParent()).removeView(wl);
+                            }
+                        }
+                        showMediaPages(sml);
+                        if (sml != null) sml.disableScroll(false);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            uiCleanup.run();
+        } else {
+            AndroidUtilities.runOnUIThread(uiCleanup);
+        }
         uninstallCrashLogger();
     }
 
@@ -732,6 +876,30 @@ public class Main {
         throwable.printStackTrace(pw);
         pw.flush();
         String trace = sw.toString();
+        boolean mentionsWall = trace.contains("ExteraWall")
+                || trace.contains("SharedMediaLayout")
+                || trace.contains("ScrollSlidingTextTabStrip")
+                || trace.contains("ProfileActivity");
+        if (!mentionsWall) {
+            if (trace.contains("ni.shikatu.")
+                    || trace.contains("ru.n08i40k.")
+                    || trace.contains("com.classicui.")
+                    || trace.contains("dev.sub5.")
+                    || trace.contains("by.aprelteam.")
+                    || trace.contains("com.exteraless.")
+                    || trace.contains("blocklist_filter")
+                    || trace.contains("ForegroundServiceDidNotStopInTimeException")
+                    || trace.contains("ForegroundServiceDidNotStartInTimeException")
+                    || trace.contains("markMentionMessageAsRead")
+                    || trace.contains("FlagSecureReason")
+                    || trace.contains("unregistredContacts")
+                    || trace.contains("NewContactBottomSheet")
+                    || trace.contains("MusicPlayerService")
+                    || trace.contains("TLRPC$Chat.gigagroup")
+                    || trace.contains("<python>")) {
+                return;
+            }
+        }
         if (trace.length() > 11500) {
             trace = trace.substring(0, 11500) + "\n...[truncated]";
         }
@@ -887,13 +1055,13 @@ public class Main {
     }
 
     public static WallLayout getWallLayout(SharedMediaLayout sml) {
-        return sml != null ? layouts.get(sml) : null;
+        return getLayout(sml);
     }
 
     public static WallLayout getWallLayoutForFragment(BaseFragment fragment) {
         if (fragment == null) return null;
         if (fragment instanceof ProfileActivity && ((ProfileActivity) fragment).sharedMediaLayout != null) {
-            WallLayout wl = layouts.get(((ProfileActivity) fragment).sharedMediaLayout);
+            WallLayout wl = getLayout(((ProfileActivity) fragment).sharedMediaLayout);
             if (wl != null) return wl;
         }
         for (WallLayout wl : openWalls) {
@@ -901,7 +1069,7 @@ public class Main {
                 return wl;
             }
         }
-        for (WallLayout wl : layouts.values()) {
+        for (WallLayout wl : snapshotLayouts()) {
             if (wl != null && wl.parentFragment == fragment) {
                 return wl;
             }
@@ -1048,18 +1216,66 @@ public class Main {
         return isHumanUserProfile(pa, getAccount(sml), dialogId);
     }
 
+    private static final XC_MethodHook checkLoadMoreScrollHook = new XC_MethodHook() {
+        @Override
+        public void beforeHookedMethod(MethodHookParam param) {
+            try {
+                if (fMediaPageSelectedType == null) {
+                    fMediaPageSelectedType = findField(SharedMediaLayout.MediaPage.class, "selectedType");
+                }
+                if (fMediaPageSelectedType != null && param.args != null && param.args.length > 0 && param.args[0] != null) {
+                    int st = fMediaPageSelectedType.getInt(param.args[0]);
+                    if (st == TAB_ID || st < 0) {
+                        param.setResult(null);
+                        return;
+                    }
+                }
+                SharedMediaLayout sml = (SharedMediaLayout) param.thisObject;
+                if (isOurTabActive(sml)) {
+                    View[] pages = getMediaPages(sml);
+                    if (pages != null && pages.length > 0 && pages[0] != null && fMediaPageSelectedType != null) {
+                        int st0 = fMediaPageSelectedType.getInt(pages[0]);
+                        if (st0 == TAB_ID || st0 < 0) {
+                            param.setResult(null);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private static final XC_MethodHook loadFromStartHook = new XC_MethodHook() {
+        @Override
+        public void beforeHookedMethod(MethodHookParam param) {
+            try {
+                if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                    int st = ((Integer) param.args[0]).intValue();
+                    if (st == TAB_ID || st < 0) {
+                        param.setResult(null);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
     private static final XC_MethodHook switchToCurrentSelectedModeHook = new XC_MethodHook() {
         @Override
         public void beforeHookedMethod(MethodHookParam param) {
             try {
                 SharedMediaLayout sml = (SharedMediaLayout) param.thisObject;
-                if (!isOurTabActive(sml)) return;
                 View[] pages = getMediaPages(sml);
-                if (pages != null && pages.length > 0 && pages[0] != null) {
-                    if (fMediaPageSelectedType == null) {
-                        fMediaPageSelectedType = findField(SharedMediaLayout.MediaPage.class, "selectedType");
-                    }
-                    if (fMediaPageSelectedType != null && fMediaPageSelectedType.getInt(pages[0]) == TAB_ID) {
+                if (pages == null || pages.length == 0) return;
+                if (fMediaPageSelectedType == null) {
+                    fMediaPageSelectedType = findField(SharedMediaLayout.MediaPage.class, "selectedType");
+                }
+                if (fMediaPageSelectedType == null) return;
+                boolean animated = param.args != null && param.args.length > 0 && Boolean.TRUE.equals(param.args[0]);
+                int a = animated ? 1 : 0;
+                if (a < pages.length && pages[a] != null) {
+                    int st = fMediaPageSelectedType.getInt(pages[a]);
+                    if (st == TAB_ID || st < 0) {
                         param.setResult(null);
                     }
                 }
@@ -1102,7 +1318,7 @@ public class Main {
                 });
             } else if (isOurTabActive(sml)) {
                 tabStrip.selectTabWithId(TAB_ID, 1.0f);
-                if (!layouts.containsKey(sml)) {
+                if (!hasLayout(sml)) {
                     final SharedMediaLayout targetSml = sml;
                     AndroidUtilities.runOnUIThread(new Runnable() {
                         @Override
@@ -1154,19 +1370,6 @@ public class Main {
     // rectangle request (the cursor rect of inputEdit reaches it through View.requestRectangleOnScreen,
     // which walks ALL ancestors; that caused scroll-to-top on every keystroke).
     private static final XC_MethodHook profileRectScrollGuardHook = new XC_MethodHook() {
-        @Override
-        public void beforeHookedMethod(MethodHookParam param) {
-            try {
-                WeakReference<Object> ref = activeProfileListView;
-                if (ref != null && ref.get() == param.thisObject) {
-                    param.setResult(Boolean.FALSE);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-    };
-
-    private static final XC_MethodHook profileChildFocusGuardHook = new XC_MethodHook() {
         @Override
         public void beforeHookedMethod(MethodHookParam param) {
             try {
@@ -1257,7 +1460,7 @@ public class Main {
         if (strip == null || !strip.hasTab(TAB_ID) || strip.getFirstTabId() != TAB_ID
                 || !Boolean.TRUE.equals(initialSelected.get(sml))) {
             handleUpdateTabs(sml);
-        } else if (isOurTabActive(sml) && !layouts.containsKey(sml)) {
+        } else if (isOurTabActive(sml) && !hasLayout(sml)) {
             onOurTabSelected(sml, false);
         }
     }
@@ -1285,11 +1488,17 @@ public class Main {
                 Object lv = fPaListView != null ? fPaListView.get(pa) : null;
                 if (la instanceof RecyclerView.Adapter) {
                     final RecyclerView.Adapter<?> adapterRef = (RecyclerView.Adapter<?>) la;
-                    if (lv instanceof RecyclerView && ((RecyclerView) lv).isComputingLayout()) {
+                    if (lv instanceof RecyclerView && (((RecyclerView) lv).isComputingLayout()
+                            || ((RecyclerView) lv).getScrollState() != RecyclerView.SCROLL_STATE_IDLE)) {
                         ((RecyclerView) lv).post(new Runnable() {
                             @Override
                             public void run() {
-                                try { adapterRef.notifyDataSetChanged(); } catch (Throwable ignored) {}
+                                try {
+                                    RecyclerView rv = (RecyclerView) lv;
+                                    if (!rv.isComputingLayout()) {
+                                        adapterRef.notifyDataSetChanged();
+                                    }
+                                } catch (Throwable ignored) {}
                             }
                         });
                     } else {
@@ -1313,8 +1522,26 @@ public class Main {
                 if (strip == null || !strip.hasTab(TAB_ID) || strip.getFirstTabId() != TAB_ID
                         || !Boolean.TRUE.equals(initialSelected.get(sml))) {
                     handleUpdateTabs(sml);
-                } else if (isOurTabActive(sml) && !layouts.containsKey(sml)) {
+                } else if (isOurTabActive(sml) && !hasLayout(sml)) {
                     onOurTabSelected(sml, false);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private static final XC_MethodHook profileDestroyHook = new XC_MethodHook() {
+        @Override
+        public void afterHookedMethod(MethodHookParam param) {
+            try {
+                if (!(param.thisObject instanceof ProfileActivity)) return;
+                ProfileActivity pa = (ProfileActivity) param.thisObject;
+                SharedMediaLayout sml = pa.sharedMediaLayout;
+                if (sml == null) return;
+                initialSelected.remove(sml);
+                WallLayout wl = removeLayout(sml);
+                if (wl != null) {
+                    wl.destroyWall();
                 }
             } catch (Throwable ignored) {
             }
@@ -1345,7 +1572,7 @@ public class Main {
             try {
                 SharedMediaLayout sml = (SharedMediaLayout) param.thisObject;
                 if (isOurTabActive(sml)) {
-                    WallLayout wl = layouts.get(sml);
+                    WallLayout wl = getLayout(sml);
                     if (wl != null && wl.listView != null && (wl.listView.canScrollVertically(-1) || wl.listView.canScrollVertically(1))) {
                         param.setResult(wl.listView);
                     } else {
@@ -1362,7 +1589,7 @@ public class Main {
         public void afterHookedMethod(MethodHookParam param) {
             try {
                 SharedMediaLayout sml = (SharedMediaLayout) param.thisObject;
-                WallLayout wl = layouts.get(sml);
+                WallLayout wl = getLayout(sml);
                 if (wl != null) wl.updateInsets(sml);
             } catch (Throwable ignored) {
             }
@@ -1454,7 +1681,7 @@ public class Main {
         public void onSamePageSelected() {
             SharedMediaLayout sml = smlRef.get();
             if (isOurTabActive(sml)) {
-                WallLayout wl = layouts.get(sml);
+                WallLayout wl = getLayout(sml);
                 if (wl != null && wl.listView != null && wl.adapter.getItemCount() > 0) {
                     wl.listView.smoothScrollToPosition(0);
                 }
@@ -1488,7 +1715,7 @@ public class Main {
         private WallLayout activeWall() {
             SharedMediaLayout sml = smlRef.get();
             if (!isOurTabActive(sml)) return null;
-            return layouts.get(sml);
+            return getLayout(sml);
         }
 
         @Override
@@ -1501,7 +1728,7 @@ public class Main {
         @Override
         public void onSearchCollapse() {
             if (original != null) original.onSearchCollapse();
-            WallLayout wl = layouts.get(smlRef.get());
+            WallLayout wl = getLayout(smlRef.get());
             if (wl != null) wl.onWallSearchCollapse();
         }
 
@@ -1588,6 +1815,23 @@ public class Main {
         }
     }
 
+    private static void unwrapSharedMediaSearch(SharedMediaLayout sml) {
+        if (sml == null) return;
+        try {
+            org.telegram.ui.ActionBar.ActionBarMenuItem sItem = sml.getSearchItem();
+            if (sItem == null) return;
+            if (fMenuItemListener == null) {
+                fMenuItemListener = findField(org.telegram.ui.ActionBar.ActionBarMenuItem.class, "listener");
+            }
+            if (fMenuItemListener == null) return;
+            Object cur = fMenuItemListener.get(sItem);
+            if (cur instanceof WallSearchListenerWrapper) {
+                sItem.setActionBarMenuItemSearchListener(((WallSearchListenerWrapper) cur).original);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void wrapDelegateIfNeeded(ScrollSlidingTextTabStrip tabStrip, SharedMediaLayout sml) {
         try {
             if (fStripDelegate == null) fStripDelegate = findField(ScrollSlidingTextTabStrip.class, "delegate");
@@ -1665,7 +1909,7 @@ public class Main {
             @Override
             public void run() {
                 try {
-                    WallLayout wl = layouts.get(sml);
+                    WallLayout wl = getLayout(sml);
                     long owner = pendingWallOpenOwner;
                     long postId = pendingWallOpenPost;
                     if (wl == null || wl.dialogId != owner || postId <= 0L || wl.items.isEmpty()) {
@@ -1717,7 +1961,7 @@ public class Main {
 
     private static boolean isOurTabActive(SharedMediaLayout sml) {
         if (sml == null) return false;
-        WallLayout wl = layouts.get(sml);
+        WallLayout wl = getLayout(sml);
         if (wl != null && wl.getVisibility() == View.VISIBLE) return true;
         return sml.scrollSlidingTextTabStrip != null && sml.scrollSlidingTextTabStrip.getCurrentTabId() == TAB_ID;
     }
@@ -1769,10 +2013,10 @@ public class Main {
                     BaseFragment pa = getProfileActivity(sml);
 
                     boolean created = false;
-                    WallLayout wl = layouts.get(sml);
+                    WallLayout wl = getLayout(sml);
                     if (wl == null) {
                         wl = new WallLayout(sml.getContext(), dialogId, account, pa, sml);
-                        layouts.put(sml, wl);
+                        putLayout(sml, wl);
                         int stripIdx = sml.scrollSlidingTextTabStrip != null ? sml.indexOfChild(sml.scrollSlidingTextTabStrip) : -1;
                         sml.addView(wl, stripIdx >= 0 ? stripIdx : -1, LayoutHelper.createFrameMatchParent());
                         created = true;
@@ -1814,7 +2058,7 @@ public class Main {
     private static void onOtherTabSelectedNow(final SharedMediaLayout sml) {
         try {
             sml.disableScroll(false);
-            WallLayout wl = layouts.get(sml);
+            WallLayout wl = getLayout(sml);
             if (wl != null) {
                 if (wl.wallSearchActive) {
                     wl.onWallSearchCollapse();
@@ -1849,7 +2093,7 @@ public class Main {
 
     private static void updateProfileCounter(ProfileActivity pa, SharedMediaLayout sml) {
         try {
-            WallLayout wl = layouts.get(sml);
+            WallLayout wl = getLayout(sml);
             int count = wl != null ? wl.items.size() : 0;
             String text = isRu() ? ("Записей: " + count) : ("Posts: " + count);
             if (fActionBarSubtitle == null) fActionBarSubtitle = findField(ProfileActivity.class, "mediaHeaderSubtitle");
@@ -2182,6 +2426,7 @@ public class Main {
         private boolean scrollToBottomNext = false;
         private int topInset = dp(48);
         private int navBottomInset = 0;
+        private View.OnLayoutChangeListener stripLayoutListener;
         private String lastDateText = "";
 
         public WallLayout(Context ctx, long dialogId, int account, BaseFragment parentFragment, SharedMediaLayout sml) {
@@ -2197,6 +2442,8 @@ public class Main {
 
             bodyColumn = new LinearLayout(ctx);
             bodyColumn.setOrientation(LinearLayout.VERTICAL);
+            topInset = computeTopInset(sml);
+            bodyColumn.setPadding(0, topInset, 0, 0);
             addView(bodyColumn, LayoutHelper.createFrameMatchParent());
 
             // Wallpaper starts strictly inside the tab (below tabs strip) with subtle rounded corners
@@ -2909,21 +3156,23 @@ public class Main {
                 textSelectionOverlay = null;
             }
 
+            M3Palette wallInitPal = M3Palette.resolve(ctx);
+
             datePill = new TextView(ctx);
             datePill.setTag("exterawall_date_pill");
-            datePill.setTextColor(themeColor(Theme.key_chat_serviceText, Color.WHITE));
+            datePill.setTextColor(wallInitPal.onSurface);
             datePill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
             datePill.setTypeface(Typeface.DEFAULT_BOLD);
+            datePill.setAllCaps(false);
             datePill.setGravity(Gravity.CENTER);
-            datePill.setPadding(dp(12), dp(4), dp(12), dp(4));
-            datePillBg = new GradientDrawable();
-            datePillBg.setColor(themeColor(Theme.key_chat_serviceBackground, 0x66000000));
-            datePillBg.setCornerRadius(dp(14));
+            datePill.setPadding(dp(14), dp(5), dp(14), dp(5));
+            datePillBg = createM3Shape(androidx.core.graphics.ColorUtils.setAlphaComponent(wallInitPal.surfaceContainerHigh, 232), 999, 999, wallInitPal.outlineVariant);
             datePill.setBackground(datePillBg);
             datePill.setVisibility(GONE);
             datePill.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     openDatePicker();
                 }
             });
@@ -2935,24 +3184,25 @@ public class Main {
             selectionBar.setGravity(Gravity.CENTER_VERTICAL);
             selectionBar.setClickable(true);
             selectionBar.setPadding(0, statusH, 0, 0);
-            selectionBar.setBackgroundColor(themeColor(Theme.key_actionBarActionModeDefault, 0xFF212121));
+            selectionBar.setBackgroundColor(wallInitPal.surfaceContainer);
             if (android.os.Build.VERSION.SDK_INT >= 21) {
-                selectionBar.setElevation(dp(6));
+                selectionBar.setElevation(0f);
             }
             selectionBar.setVisibility(GONE);
 
-            int modeIconColor = themeColor(Theme.key_actionBarActionModeDefaultIcon, 0xFFFFFFFF);
-            int modeSelColor = themeColor(Theme.key_actionBarActionModeDefaultSelector, 0x22FFFFFF);
+            int modeIconColor = wallInitPal.onSurface;
+            int modeSelColor = wallInitPal.rippleOnSurface;
 
             ImageView closeSelBtn = new ImageView(ctx);
             closeSelBtn.setScaleType(ImageView.ScaleType.CENTER);
             int backRes = resolveDrawable("ic_ab_back");
             if (backRes != 0) closeSelBtn.setImageResource(backRes);
             closeSelBtn.setColorFilter(new PorterDuffColorFilter(modeIconColor, PorterDuff.Mode.SRC_IN));
-            closeSelBtn.setBackground(Theme.createSelectorDrawable(modeSelColor, 1));
+            closeSelBtn.setBackground(createM3Ripple(Color.TRANSPARENT, modeSelColor, 999, 999, 0));
             closeSelBtn.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     exitSelectionMode(true);
                 }
             });
@@ -2968,12 +3218,13 @@ public class Main {
             deleteSelBtn.setScaleType(ImageView.ScaleType.CENTER);
             int delRes = resolveDrawable("msg_delete");
             if (delRes != 0) deleteSelBtn.setImageResource(delRes);
-            deleteSelBtn.setColorFilter(new PorterDuffColorFilter(modeIconColor, PorterDuff.Mode.SRC_IN));
-            deleteSelBtn.setBackground(Theme.createSelectorDrawable(modeSelColor, 1));
+            deleteSelBtn.setColorFilter(new PorterDuffColorFilter(wallInitPal.error, PorterDuff.Mode.SRC_IN));
+            deleteSelBtn.setBackground(createM3Ripple(Color.TRANSPARENT, wallInitPal.rippleOnError, 999, 999, 0));
             deleteSelBtn.setContentDescription(isRu() ? "Удалить" : "Delete");
             deleteSelBtn.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     deleteSelectedPosts();
                 }
             });
@@ -2991,26 +3242,22 @@ public class Main {
             emptyView = new TextView(ctx);
             emptyView.setTag("exterawall_empty");
             emptyView.setText(isRu() ? "Сообщений на стене пока нет" : "No messages on wall yet");
-            emptyView.setTextColor(themeColor(Theme.key_chat_serviceText, Color.WHITE));
+            emptyView.setTextColor(wallInitPal.onSurfaceVariant);
             emptyView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
             emptyView.setTypeface(Typeface.DEFAULT_BOLD);
             emptyView.setGravity(Gravity.CENTER);
-            emptyView.setPadding(dp(16), dp(8), dp(16), dp(8));
-            emptyViewBg = new GradientDrawable();
-            emptyViewBg.setColor(themeColor(Theme.key_chat_serviceBackground, 0x66000000));
-            emptyViewBg.setCornerRadius(dp(14));
+            emptyView.setPadding(dp(18), dp(10), dp(18), dp(10));
+            emptyViewBg = createM3Shape(androidx.core.graphics.ColorUtils.setAlphaComponent(wallInitPal.surfaceContainerHigh, 232), 20, 20, wallInitPal.outlineVariant);
             emptyView.setBackground(emptyViewBg);
             emptyView.setVisibility(GONE);
             feedWrap.addView(emptyView, LayoutHelper.createFrame(-2, -2, Gravity.CENTER));
 
             loadingView = new FrameLayout(ctx);
             loadingView.setTag("exterawall_loading");
-            loadingViewBg = new GradientDrawable();
-            loadingViewBg.setColor(themeColor(Theme.key_chat_serviceBackground, 0x66000000));
-            loadingViewBg.setCornerRadius(dp(24));
+            loadingViewBg = createM3Shape(androidx.core.graphics.ColorUtils.setAlphaComponent(wallInitPal.surfaceContainerHigh, 232), 999, 999, wallInitPal.outlineVariant);
             loadingView.setBackground(loadingViewBg);
             ProgressBar pb = new ProgressBar(ctx);
-            pb.getIndeterminateDrawable().setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            pb.getIndeterminateDrawable().setColorFilter(wallInitPal.primary, PorterDuff.Mode.SRC_IN);
             loadingView.addView(pb, LayoutHelper.createFrame(28, 28, Gravity.CENTER));
             loadingView.setVisibility(GONE);
             feedWrap.addView(loadingView, LayoutHelper.createFrame(48, 48, Gravity.CENTER));
@@ -3105,6 +3352,7 @@ public class Main {
         @Override
         public void onLayout(boolean changed, int left, int top, int right, int bottom) {
             super.onLayout(changed, left, top, right, bottom);
+            if (sml != null) updateInsets(sml);
             updateKeyboardVisibilityState();
         }
 
@@ -3156,7 +3404,26 @@ public class Main {
             exitSelectionMode(false);
             openWalls.remove(this);
             wallScopedRecyclerViews.remove(listView);
+            try {
+                if (parentFragment instanceof ProfileActivity) {
+                    if (fPaListView == null) fPaListView = findField(ProfileActivity.class, "listView");
+                    if (fPaListView != null) {
+                        Object plv = fPaListView.get(parentFragment);
+                        if (plv instanceof RecyclerView) {
+                            wallScopedRecyclerViews.remove((RecyclerView) plv);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             detachKeyboardListener();
+            try {
+                if (sml != null && sml.scrollSlidingTextTabStrip != null && stripLayoutListener != null) {
+                    sml.scrollSlidingTextTabStrip.removeOnLayoutChangeListener(stripLayoutListener);
+                }
+            } catch (Throwable ignored) {
+            }
+            stripLayoutListener = null;
             keyboardVisible = false;
             keyboardOpeningPending = false;
             cancelActiveShiftAnim();
@@ -3169,11 +3436,90 @@ public class Main {
             setProfileInputFocused(false);
             setMainBottomTabsVisible(true);
             try {
-                inputEdit.clearFocus();
-                AndroidUtilities.hideKeyboard(inputEdit);
+                if (inputEdit != null) {
+                    inputEdit.clearFocus();
+                    AndroidUtilities.hideKeyboard(inputEdit);
+                }
             } catch (Throwable ignored) {
             }
             dispatchWallCallback("onWallDetached", this);
+        }
+
+        void destroyWall() {
+            try {
+                openWalls.remove(this);
+                wallScopedRecyclerViews.remove(listView);
+                try {
+                    if (parentFragment instanceof ProfileActivity) {
+                        if (fPaListView == null) fPaListView = findField(ProfileActivity.class, "listView");
+                        if (fPaListView != null) {
+                            Object plv = fPaListView.get(parentFragment);
+                            if (plv instanceof RecyclerView) {
+                                wallScopedRecyclerViews.remove((RecyclerView) plv);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                detachKeyboardListener();
+                if (sml != null) {
+                    try {
+                        if (sml.scrollSlidingTextTabStrip != null) {
+                            if (stripLayoutListener != null) {
+                                sml.scrollSlidingTextTabStrip.removeOnLayoutChangeListener(stripLayoutListener);
+                            }
+                            unwrapDelegate(sml.scrollSlidingTextTabStrip);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    unwrapSharedMediaSearch(sml);
+                }
+                stripLayoutListener = null;
+                stopCooldown();
+                if (wallSearchDebounceRunnable != null) {
+                    removeCallbacks(wallSearchDebounceRunnable);
+                    wallSearchDebounceRunnable = null;
+                }
+                if (dismissQuoteOverlay != null) {
+                    removeCallbacks(dismissQuoteOverlay);
+                    dismissQuoteOverlay = null;
+                }
+                if (anonBorderAnim != null) {
+                    try { anonBorderAnim.cancel(); } catch (Throwable ignored) {}
+                    anonBorderAnim = null;
+                }
+                cancelActiveShiftAnim();
+                destroyNativeEmojiPanel(false);
+                removeMediaObserver(false);
+                final WallEnterView ev = wallEnterView;
+                wallEnterView = null;
+                if (ev != null) {
+                    try { ev.onPause(); } catch (Throwable ignored) {}
+                    try { ev.onDestroy(); } catch (Throwable ignored) {}
+                }
+                try {
+                    if (listView != null) listView.setAdapter(null);
+                } catch (Throwable ignored) {
+                }
+                for (WallItem it : items) {
+                    if (it != null && it.msgObj != null) {
+                        wallMessages.remove(it.msgObj);
+                        wallMessageOwners.remove(it.msgObj);
+                        anonymousWallMessages.remove(it.msgObj);
+                        it.msgObj = null;
+                    }
+                }
+                items.clear();
+                displayItems.clear();
+                searchRemoteItems.clear();
+                customBackgroundDrawable = null;
+                customComposerBackground = null;
+                composerGlassDrawable = null;
+                customBannerBackground = null;
+                customResourcesProvider = null;
+                customCellResourcesProvider = null;
+            } catch (Throwable ignored) {
+            }
         }
 
         @Override
@@ -3182,6 +3528,7 @@ public class Main {
             if (!openWalls.contains(this)) openWalls.add(this);
             wallScopedRecyclerViews.put(listView, Boolean.TRUE);
             attachKeyboardListener();
+            if (sml != null) updateInsets(sml);
             if (wallEnterView != null) {
                 try { wallEnterView.onResume(); } catch (Throwable ignored) {}
             }
@@ -3571,12 +3918,9 @@ public class Main {
                         }
                     } else {
                         composerGlassDrawable = null;
-                        android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
-                        gd.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-                        gd.setCornerRadius(dp(24));
-                        gd.setColor(panelBg);
-                        gd.setStroke(Math.max(1, dp(1)), androidx.core.graphics.ColorUtils.setAlphaComponent(textCol, 18));
-                        composer.setBackground(gd);
+                        M3Palette cPal = M3Palette.resolve(getContext());
+                        composer.setBackground(createM3Shape(cPal.surfaceContainerHigh, 24, 24, cPal.outlineVariant));
+                        if (Build.VERSION.SDK_INT >= 21) composer.setElevation(0f);
                         composer.setClipToOutline(true);
                     }
                 }
@@ -3587,14 +3931,13 @@ public class Main {
                     pinnedBanner.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
                     composerNotice.setBackground(rs != null ? rs.newDrawable().mutate() : customBannerBackground);
                 } else {
-                    android.graphics.drawable.GradientDrawable rbGd = new android.graphics.drawable.GradientDrawable();
-                    rbGd.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-                    rbGd.setCornerRadius(dp(18));
-                    rbGd.setColor(isLiquidGlassEnabled() ? androidx.core.graphics.ColorUtils.setAlphaComponent(panelBg, 212) : panelBg);
-                    rbGd.setStroke(Math.max(1, dp(1)), androidx.core.graphics.ColorUtils.setAlphaComponent(textCol, 20));
-                    replyBanner.setBackground(rbGd);
-                    pinnedBanner.setBackgroundColor(topPanelBg);
-                    composerNotice.setBackgroundColor(panelBg);
+                    M3Palette bPal = M3Palette.resolve(getContext());
+                    int rbFill = isLiquidGlassEnabled()
+                            ? androidx.core.graphics.ColorUtils.setAlphaComponent(bPal.surfaceContainer, 218)
+                            : bPal.surfaceContainer;
+                    replyBanner.setBackground(createM3Shape(rbFill, 20, 20, bPal.outlineVariant));
+                    pinnedBanner.setBackgroundColor(bPal.surfaceContainer);
+                    composerNotice.setBackgroundColor(bPal.surfaceContainer);
                 }
 
                 inputEdit.setTextColor(textCol);
@@ -3665,17 +4008,30 @@ public class Main {
                     try { scheduleBtn.setBackground(Theme.createSelectorDrawable(selectorCol, 1)); } catch (Throwable ignored) {}
                 }
 
+                M3Palette pillPal = M3Palette.resolve(getContext());
                 int pillBg = customPillBgColor != null
                         ? customPillBgColor.intValue()
-                        : wallColor(Theme.key_chat_serviceBackground, 0x66000000);
+                        : androidx.core.graphics.ColorUtils.setAlphaComponent(pillPal.surfaceContainerHigh, 232);
                 int pillTxt = customPillTextColor != null
                         ? customPillTextColor.intValue()
-                        : wallColor(Theme.key_chat_serviceText, Color.WHITE);
+                        : pillPal.onSurface;
                 datePill.setTextColor(pillTxt);
-                if (datePillBg != null) datePillBg.setColor(pillBg);
-                emptyView.setTextColor(pillTxt);
-                if (emptyViewBg != null) emptyViewBg.setColor(pillBg);
-                if (loadingViewBg != null) loadingViewBg.setColor(pillBg);
+                if (datePillBg != null) {
+                    datePillBg.setColor(pillBg);
+                    datePillBg.setStroke(Math.max(1, dp(1)), pillPal.outlineVariant);
+                }
+                emptyView.setTextColor(customPillTextColor != null ? pillTxt : pillPal.onSurfaceVariant);
+                if (emptyViewBg != null) {
+                    emptyViewBg.setColor(pillBg);
+                    emptyViewBg.setStroke(Math.max(1, dp(1)), pillPal.outlineVariant);
+                }
+                if (loadingViewBg != null) {
+                    loadingViewBg.setColor(pillBg);
+                    loadingViewBg.setStroke(Math.max(1, dp(1)), pillPal.outlineVariant);
+                }
+                if (selectionBar != null) {
+                    selectionBar.setBackgroundColor(pillPal.surfaceContainer);
+                }
 
                 updateComposerAnonStyle();
                 wallpaperBox.invalidate();
@@ -3832,27 +4188,43 @@ public class Main {
             super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
         }
 
-        void updateInsets(SharedMediaLayout sml) {
+        private int computeTopInset(SharedMediaLayout targetSml) {
             int top = 0;
             try {
-                if (sml.scrollSlidingTextTabStrip != null && sml.scrollSlidingTextTabStrip.getBottom() > 0) {
-                    top = sml.scrollSlidingTextTabStrip.getBottom();
-                }
-                if (top <= 0) {
-                    View[] pages = getMediaPages(sml);
-                    if (pages != null && pages.length > 0 && pages[0] != null) {
-                        Field fList = findField(SharedMediaLayout.MediaPage.class, "listView");
-                        if (fList != null) {
-                            View lv = (View) fList.get(pages[0]);
-                            if (lv != null && lv.getPaddingTop() > 0) {
-                                top = lv.getPaddingTop() - dp(8);
-                            }
-                        }
+                View strip = targetSml != null ? targetSml.scrollSlidingTextTabStrip : null;
+                if (strip != null) {
+                    if (strip.getBottom() > 0) {
+                        top = strip.getBottom() + Math.round(strip.getTranslationY());
+                    } else if (strip.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) strip.getLayoutParams();
+                        int sh = strip.getMeasuredHeight() > 0 ? strip.getMeasuredHeight()
+                                : (lp.height > 0 ? lp.height : dp(50));
+                        top = lp.topMargin + sh;
                     }
                 }
             } catch (Throwable ignored) {
             }
-            int newTop = Math.max(dp(44), top);
+            return Math.max(dp(44), top > 0 ? top : dp(48));
+        }
+
+        void updateInsets(SharedMediaLayout sml) {
+            try {
+                View strip = sml != null ? sml.scrollSlidingTextTabStrip : null;
+                if (strip != null && stripLayoutListener == null) {
+                    final SharedMediaLayout smlRef = sml;
+                    stripLayoutListener = new View.OnLayoutChangeListener() {
+                        @Override
+                        public void onLayoutChange(View v, int left, int t, int right, int b, int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                            if (t != oldTop || b != oldBottom) {
+                                updateInsets(smlRef);
+                            }
+                        }
+                    };
+                    strip.addOnLayoutChangeListener(stripLayoutListener);
+                }
+            } catch (Throwable ignored) {
+            }
+            int newTop = computeTopInset(sml);
             int bottom = 0;
             try {
                 if (fPagesPaddingBottom == null) {
@@ -3872,15 +4244,19 @@ public class Main {
                     bottom += dp(64);
                 }
             }
-            if (topInset != newTop || navBottomInset != bottom) {
+            if (topInset != newTop || navBottomInset != bottom || bodyColumn.getPaddingTop() != newTop) {
                 topInset = newTop;
                 navBottomInset = bottom;
-                bodyColumn.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        applyColumnPadding();
-                    }
-                });
+                if (!bodyColumn.isInLayout() && (sml == null || !sml.isInLayout())) {
+                    applyColumnPaddingAttempt(0);
+                } else {
+                    bodyColumn.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            applyColumnPadding();
+                        }
+                    });
+                }
             }
         }
 
@@ -3893,13 +4269,13 @@ public class Main {
             if (bodyColumn.getPaddingTop() == topInset && bodyColumn.getPaddingBottom() == 0 && listView.getPaddingBottom() == listBottom) {
                 return;
             }
-            if ((isParentListBusy(sml) || bodyColumn.isInLayout()) && attempt < 15) {
+            if ((bodyColumn.isInLayout() || (sml != null && sml.isInLayout())) && attempt < 15) {
                 bodyColumn.postDelayed(new Runnable() {
                     @Override
                     public void run() {
                         applyColumnPaddingAttempt(attempt + 1);
                     }
-                }, 32);
+                }, 16);
                 return;
             }
             bodyColumn.setPadding(0, topInset, 0, 0);
@@ -4179,6 +4555,17 @@ public class Main {
                         blurFactory = (org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory)
                                 org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory.class
                                         .getConstructor(Class.forName("org.telegram.ui.Components.blur3.source.BlurredBackgroundSource"))
+                                        .newInstance(src);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (blurFactory == null) {
+                    try {
+                        Class<?> cGlassSrc = Class.forName("org.telegram.utils.glass.source.GlassSourceColor");
+                        Object src = cGlassSrc.getDeclaredConstructor().newInstance();
+                        blurFactory = (org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory)
+                                org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory.class
+                                        .getConstructor(Class.forName("org.telegram.utils.glass.source.GlassSource"))
                                         .newInstance(src);
                     } catch (Throwable ignored) {
                     }
@@ -4667,7 +5054,7 @@ public class Main {
                             wl.viewerHasSpecial = val;
                         }
                     }
-                    for (WallLayout wl : new ArrayList<>(layouts.values())) {
+                    for (WallLayout wl : snapshotLayouts()) {
                         if (wl != null && wl.account == account) {
                             wl.viewerHasSpecial = val;
                         }
@@ -5641,7 +6028,7 @@ public class Main {
                 try { prev.cancel(); } catch (Throwable ignored) {}
                 if (resetAnimating && cell != null) {
                     try {
-                        Object params = cell.getTransitionParams();
+                        Object params = getCellTransitionParams(cell);
                         if (params != null) {
                             Method mReset = params.getClass().getMethod("resetAnimation");
                             mReset.invoke(params);
@@ -5770,7 +6157,7 @@ public class Main {
                                 Field progressField = null;
                                 boolean cellChanged = false;
                                 try {
-                                    rawParams = cell.getTransitionParams();
+                                    rawParams = getCellTransitionParams(cell);
                                     if (rawParams != null) {
                                         Class<?> pCls = rawParams.getClass();
                                         Method mAnimateChange = pCls.getMethod("animateChange");
@@ -7225,18 +7612,17 @@ public class Main {
             monthCal.setTimeInMillis(displayItems.get(pos).createdAt * 1000L);
             monthCal.set(Calendar.DAY_OF_MONTH, 1);
 
-            final int bgColor = themeColor(Theme.key_dialogBackground, 0xFF1F2732);
-            final int textColor = themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
-            final int subColor = themeColor(Theme.key_windowBackgroundWhiteGrayText3, 0xFF8E99A4);
-            final int accentColor = themeColor(Theme.key_featuredStickers_addButton, 0xFF4EA4F6);
+            final M3Palette pal = M3Palette.resolve(ctx);
+            final int bgColor = pal.surfaceContainerHigh;
+            final int textColor = pal.onSurface;
+            final int subColor = pal.onSurfaceVariant;
+            final int accentColor = pal.primary;
 
             LinearLayout root = new LinearLayout(ctx);
             root.setOrientation(LinearLayout.VERTICAL);
-            root.setPadding(dp(16), dp(14), dp(16), dp(10));
-            GradientDrawable rootBg = new GradientDrawable();
-            rootBg.setColor(bgColor);
-            rootBg.setCornerRadius(dp(14));
-            root.setBackground(rootBg);
+            root.setPadding(dp(18), dp(16), dp(18), dp(12));
+            root.setBackground(createM3Shape(bgColor, 28, 28, 0));
+            if (Build.VERSION.SDK_INT >= 21) root.setElevation(0f);
 
             LinearLayout header = new LinearLayout(ctx);
             header.setOrientation(LinearLayout.HORIZONTAL);
@@ -7244,9 +7630,10 @@ public class Main {
 
             TextView prevBtn = new TextView(ctx);
             prevBtn.setText("‹");
-            prevBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
+            prevBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
             prevBtn.setTextColor(accentColor);
             prevBtn.setGravity(Gravity.CENTER);
+            prevBtn.setBackground(createM3Ripple(pal.surfaceContainerHighest, pal.rippleOnSurface, 999, 999, 0));
 
             final TextView monthTitle = new TextView(ctx);
             monthTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
@@ -7256,9 +7643,10 @@ public class Main {
 
             TextView nextBtn = new TextView(ctx);
             nextBtn.setText("›");
-            nextBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
+            nextBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
             nextBtn.setTextColor(accentColor);
             nextBtn.setGravity(Gravity.CENTER);
+            nextBtn.setBackground(createM3Ripple(pal.surfaceContainerHighest, pal.rippleOnSurface, 999, 999, 0));
 
             header.addView(prevBtn, LayoutHelper.createLinear(40, 40));
             header.addView(monthTitle, LayoutHelper.createLinear(0, -2, 1f));
@@ -7324,18 +7712,12 @@ public class Main {
                                 boolean isCur = dKey == selectedDayKey;
                                 tv.setText(String.valueOf(dayNum));
                                 if (isCur) {
-                                    GradientDrawable circle = new GradientDrawable();
-                                    circle.setShape(GradientDrawable.OVAL);
-                                    circle.setColor(accentColor);
-                                    tv.setBackground(circle);
-                                    tv.setTextColor(Color.WHITE);
+                                    tv.setBackground(createM3Ripple(pal.primary, pal.rippleOnPrimary, 999, 999, 0));
+                                    tv.setTextColor(pal.onPrimary);
                                     tv.setTypeface(Typeface.DEFAULT_BOLD);
                                 } else if (hasPosts) {
-                                    GradientDrawable circle = new GradientDrawable();
-                                    circle.setShape(GradientDrawable.OVAL);
-                                    circle.setColor((accentColor & 0x00FFFFFF) | 0x26000000);
-                                    tv.setBackground(circle);
-                                    tv.setTextColor(textColor);
+                                    tv.setBackground(createM3Ripple(pal.primaryContainer, pal.rippleOnSurface, 999, 999, 0));
+                                    tv.setTextColor(pal.onPrimaryContainer);
                                     tv.setTypeface(Typeface.DEFAULT_BOLD);
                                 } else {
                                     tv.setTextColor(subColor);
@@ -7347,6 +7729,7 @@ public class Main {
                                     tv.setOnClickListener(new OnClickListener() {
                                         @Override
                                         public void onClick(View v) {
+                                            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                                             dlg.dismiss();
                                             Calendar target = Calendar.getInstance();
                                             target.set(targetYear, targetMonth, dayNum, 0, 0, 0);
@@ -7427,6 +7810,7 @@ public class Main {
             prevBtn.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     monthCal.add(Calendar.MONTH, -1);
                     renderHolder[0].run();
                 }
@@ -7434,6 +7818,7 @@ public class Main {
             nextBtn.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     monthCal.add(Calendar.MONTH, 1);
                     renderHolder[0].run();
                 }
@@ -7631,24 +8016,18 @@ public class Main {
                         : ApplicationLoader.applicationContext;
                 if (ctx == null || item == null || item.reactions.isEmpty()) return;
                 final boolean ru = isRu();
+                final M3Palette pal = M3Palette.resolve(ctx);
                 final org.telegram.ui.ActionBar.BottomSheet sheet = new org.telegram.ui.ActionBar.BottomSheet(ctx, false);
 
                 LinearLayout root = new LinearLayout(ctx);
                 root.setOrientation(LinearLayout.VERTICAL);
-                GradientDrawable sheetBg = new GradientDrawable();
-                sheetBg.setColor(themeColor(Theme.key_dialogBackground, 0xFF1E2630));
-                sheetBg.setCornerRadii(new float[]{dp(16), dp(16), dp(16), dp(16), 0, 0, 0, 0});
-                root.setBackground(sheetBg);
+                styleM3BottomSheet(sheet, root, pal);
 
-                View handle = new View(ctx);
-                GradientDrawable handleBg = new GradientDrawable();
-                handleBg.setColor(themeColor(Theme.key_sheet_scrollUp, 0x448E99A4));
-                handleBg.setCornerRadius(dp(2));
-                handle.setBackground(handleBg);
-                LinearLayout.LayoutParams hLp = LayoutHelper.createLinear(36, 4);
+                View handle = createM3DragHandle(ctx, pal);
+                LinearLayout.LayoutParams hLp = LayoutHelper.createLinear(32, 4);
                 hLp.gravity = Gravity.CENTER_HORIZONTAL;
-                hLp.topMargin = dp(8);
-                hLp.bottomMargin = dp(8);
+                hLp.topMargin = dp(10);
+                hLp.bottomMargin = dp(10);
                 root.addView(handle, hLp);
 
                 int totalCount = 0;
@@ -7660,7 +8039,8 @@ public class Main {
 
                 final android.widget.HorizontalScrollView tabsScroll = new android.widget.HorizontalScrollView(ctx);
                 tabsScroll.setHorizontalScrollBarEnabled(false);
-                tabsScroll.setPadding(dp(12), dp(2), dp(12), dp(10));
+                tabsScroll.setClipToPadding(false);
+                tabsScroll.setPadding(dp(16), dp(2), dp(16), dp(12));
                 final LinearLayout tabsRow = new LinearLayout(ctx);
                 tabsRow.setOrientation(LinearLayout.HORIZONTAL);
                 tabsRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -7668,21 +8048,21 @@ public class Main {
                 root.addView(tabsScroll, LayoutHelper.createLinear(-1, -2));
 
                 View sep = new View(ctx);
-                sep.setBackgroundColor(0x188E99A4);
+                sep.setBackgroundColor(pal.outlineVariant);
                 root.addView(sep, new LinearLayout.LayoutParams(-1, 1));
 
                 android.widget.ScrollView listScroll = new android.widget.ScrollView(ctx);
-                listScroll.setVerticalScrollBarEnabled(true);
+                listScroll.setVerticalScrollBarEnabled(false);
+                listScroll.setClipToPadding(false);
                 final LinearLayout usersBox = new LinearLayout(ctx);
                 usersBox.setOrientation(LinearLayout.VERTICAL);
-                usersBox.setPadding(0, dp(4), 0, dp(12));
+                usersBox.setPadding(dp(8), dp(6), dp(8), dp(16) + getM3NavBottom());
                 listScroll.addView(usersBox, new FrameLayout.LayoutParams(-1, -2));
                 LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(-1, dp(340));
                 root.addView(listScroll, scrollLp);
 
-                final int accent = themeColor(Theme.key_featuredStickers_addButton, 0xFF4EA4F6);
-                final int textColor = themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
-                final int subColor = themeColor(Theme.key_dialogTextGray2, 0xFF8E99A4);
+                final int textColor = pal.onSurface;
+                final int subColor = pal.onSurfaceVariant;
 
                 final Runnable[] renderAll = new Runnable[1];
                 renderAll[0] = new Runnable() {
@@ -7704,18 +8084,22 @@ public class Main {
                             final String tKey = tabKeys.get(t);
                             final boolean active = tKey.equals(activeFilter[0]);
                             TextView tv = new TextView(ctx);
-                            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+                            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
                             tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-                            tv.setTextColor(active ? Color.WHITE : textColor);
-                            tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+                            tv.setAllCaps(false);
+                            tv.setTextColor(active ? pal.onPrimaryContainer : pal.onSurfaceVariant);
+                            tv.setPadding(dp(14), dp(7), dp(14), dp(7));
                             tv.setText(formatNativeEmoji(tabLabels.get(t), tv));
-                            GradientDrawable tbBg = new GradientDrawable();
-                            tbBg.setCornerRadius(dp(16));
-                            tbBg.setColor(active ? accent : 0x1E8E99A4);
-                            tv.setBackground(tbBg);
+                            tv.setBackground(createM3Ripple(
+                                    active ? pal.primaryContainer : pal.surfaceContainerHigh,
+                                    pal.rippleOnSurface,
+                                    999, 999,
+                                    active ? 0 : pal.outlineVariant
+                            ));
                             tv.setOnClickListener(new OnClickListener() {
                                 @Override
                                 public void onClick(View v) {
+                                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                                     activeFilter[0] = tKey;
                                     renderAll[0].run();
                                 }
@@ -7734,7 +8118,8 @@ public class Main {
                                 LinearLayout row = new LinearLayout(ctx);
                                 row.setOrientation(LinearLayout.HORIZONTAL);
                                 row.setGravity(Gravity.CENTER_VERTICAL);
-                                row.setPadding(dp(16), dp(8), dp(16), dp(8));
+                                row.setPadding(dp(12), dp(8), dp(12), dp(8));
+                                row.setBackground(createM3Ripple(Color.TRANSPARENT, pal.rippleOnSurface, 16, 16, 0));
 
                                 BackupImageView av = new BackupImageView(ctx);
                                 av.setRoundRadius(dp(19));
@@ -8760,17 +9145,29 @@ public class Main {
                         : "🚫 Reporting is restricted due to too many false reports");
                 return;
             }
+            final M3Palette pal = M3Palette.resolve(ctx);
             final Theme.ResourcesProvider rp = effectiveCellProvider();
             final org.telegram.ui.ActionBar.BottomSheet sheet = new org.telegram.ui.ActionBar.BottomSheet(ctx, true, rp);
-            sheet.setApplyBottomPadding(true);
             try { sheet.smoothKeyboardAnimationEnabled = true; } catch (Throwable ignored) {}
 
             LinearLayout root = new LinearLayout(ctx);
             root.setOrientation(LinearLayout.VERTICAL);
-            root.setPadding(0, dp(4), 0, dp(12));
+            root.setPadding(0, dp(4), 0, dp(16) + getM3NavBottom());
+            styleM3BottomSheet(sheet, root, pal);
 
-            org.telegram.ui.Cells.HeaderCell header = new org.telegram.ui.Cells.HeaderCell(ctx, rp);
+            View handle = createM3DragHandle(ctx, pal);
+            LinearLayout.LayoutParams hLp = LayoutHelper.createLinear(32, 4);
+            hLp.gravity = Gravity.CENTER_HORIZONTAL;
+            hLp.topMargin = dp(6);
+            hLp.bottomMargin = dp(6);
+            root.addView(handle, hLp);
+
+            TextView header = new TextView(ctx);
             header.setText(ru ? "Пожаловаться" : "Report");
+            header.setTextColor(pal.onSurface);
+            header.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
+            header.setTypeface(AndroidUtilities.bold());
+            header.setPadding(dp(22), dp(6), dp(22), dp(8));
             root.addView(header, LayoutHelper.createLinear(-1, -2));
 
             final String[] presetLabels = ru
@@ -8782,24 +9179,20 @@ public class Main {
 
             final org.telegram.ui.Components.EditTextBoldCursor commentEdit = new org.telegram.ui.Components.EditTextBoldCursor(ctx);
             commentEdit.setHint(ru ? "Дополнительный комментарий (необязательно)" : "Additional comment (optional)");
-            commentEdit.setTextColor(wallColor(Theme.key_dialogTextBlack, 0xFFFFFFFF));
-            commentEdit.setHintTextColor(wallColor(Theme.key_dialogTextHint, 0xFF8E99A4));
-            commentEdit.setCursorColor(wallColor(Theme.key_windowBackgroundWhiteBlueHeader, 0xFF4EA4F6));
+            commentEdit.setTextColor(pal.onSurface);
+            commentEdit.setHintTextColor(pal.onSurfaceVariant);
+            commentEdit.setCursorColor(pal.primary);
             commentEdit.setCursorSize(dp(20));
             commentEdit.setCursorWidth(1.5f);
             commentEdit.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
             commentEdit.setSingleLine(false);
             commentEdit.setMaxLines(4);
             commentEdit.setPadding(dp(14), dp(12), dp(14), dp(12));
-            GradientDrawable inputBg = new GradientDrawable();
-            inputBg.setCornerRadius(dp(10));
-            inputBg.setColor(wallColor(Theme.key_windowBackgroundGray, 0x18888888));
-            inputBg.setStroke(Math.max(1, dp(1)), wallColor(Theme.key_divider, 0x26888888));
-            commentEdit.setBackground(inputBg);
+            commentEdit.setBackground(createM3Shape(pal.surfaceContainerHigh, 12, 12, pal.outlineVariant));
 
-            final int accentCol = wallColor(Theme.key_featuredStickers_addButton, 0xFF4EA4F6);
-            final int normalTextCol = wallColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
-            final int normalIconCol = wallColor(Theme.key_dialogIcon, 0xFF8E99A4);
+            final int accentCol = pal.primary;
+            final int normalTextCol = pal.onSurface;
+            final int normalIconCol = pal.onSurfaceVariant;
 
             for (int i = 0; i < presetLabels.length; i++) {
                 final int idx = i;
@@ -8811,10 +9204,11 @@ public class Main {
                 } else {
                     tc.setText(label, i < presetLabels.length - 1);
                 }
-                tc.setBackground(Theme.createSelectorDrawable(wallColor(Theme.key_listSelector, 0x22888888), 2));
+                tc.setBackground(createM3Ripple(Color.TRANSPARENT, pal.rippleOnSurface, 0, 0, 0));
                 tc.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                         selectedPreset[0] = label;
                         for (int j = 0; j < reasonCells.size(); j++) {
                             org.telegram.ui.Cells.TextCell c = reasonCells.get(j);
@@ -8851,14 +9245,15 @@ public class Main {
             TextView submitBtn = new TextView(ctx);
             submitBtn.setText(ru ? "Отправить жалобу" : "Send Report");
             submitBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
-            submitBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            submitBtn.setTypeface(AndroidUtilities.bold());
+            submitBtn.setAllCaps(false);
             submitBtn.setGravity(Gravity.CENTER);
-            submitBtn.setTextColor(wallColor(Theme.key_featuredStickers_buttonText, Color.WHITE));
-            submitBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(
-                    dp(8), accentCol, wallColor(Theme.key_featuredStickers_addButtonPressed, 0xFF3A8DDE)));
+            submitBtn.setTextColor(pal.onPrimary);
+            submitBtn.setBackground(createM3Ripple(pal.primary, pal.rippleOnPrimary, 999, 999, 0));
             submitBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     String comment = commentEdit.getText() != null ? commentEdit.getText().toString().trim() : "";
                     String preset = selectedPreset[0];
                     final String reason;
@@ -9591,45 +9986,42 @@ public class Main {
             public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int viewType) {
                 Context pCtx = parent.getContext();
                 if (viewType == 2) {
+                    M3Palette fPal = M3Palette.resolve(pCtx);
                     FrameLayout wrap = new FrameLayout(pCtx);
                     wrap.setLayoutParams(new RecyclerView.LayoutParams(-1, -2));
                     wrap.setPadding(0, dp(12), 0, dp(20));
                     LinearLayout row = new LinearLayout(pCtx);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setPadding(dp(14), dp(7), dp(14), dp(7));
-                    GradientDrawable fBg = new GradientDrawable();
-                    fBg.setColor(themeColor(Theme.key_chat_serviceBackground, 0x55000000));
-                    fBg.setCornerRadius(dp(16));
-                    row.setBackground(fBg);
+                    row.setPadding(dp(16), dp(8), dp(16), dp(8));
+                    row.setBackground(createM3Shape(androidx.core.graphics.ColorUtils.setAlphaComponent(fPal.surfaceContainerHigh, 232), 999, 999, fPal.outlineVariant));
                     ProgressBar pb = new ProgressBar(pCtx);
                     try {
-                        pb.getIndeterminateDrawable().setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+                        pb.getIndeterminateDrawable().setColorFilter(fPal.primary, PorterDuff.Mode.SRC_IN);
                     } catch (Throwable ignored) {
                     }
                     LinearLayout.LayoutParams pbLp = LayoutHelper.createLinear(16, 16);
                     pbLp.rightMargin = dp(8);
                     row.addView(pb, pbLp);
                     TextView tv = new TextView(pCtx);
-                    tv.setTextColor(0xDDFFFFFF);
+                    tv.setTextColor(fPal.onSurfaceVariant);
                     tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
                     row.addView(tv, LayoutHelper.createLinear(-2, -2));
                     wrap.addView(row, LayoutHelper.createFrame(-2, -2, Gravity.CENTER));
                     return new RecyclerListView.Holder(wrap);
                 }
                 if (viewType == 1) {
+                    M3Palette dPal = M3Palette.resolve(pCtx);
                     FrameLayout wrap = new FrameLayout(pCtx);
                     wrap.setLayoutParams(new RecyclerView.LayoutParams(-1, -2));
                     wrap.setPadding(0, dp(8), 0, dp(6));
                     TextView tv = new TextView(pCtx);
-                    tv.setTextColor(Color.WHITE);
+                    tv.setTextColor(dPal.onSurface);
                     tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+                    tv.setTypeface(Typeface.DEFAULT_BOLD);
                     tv.setGravity(Gravity.CENTER);
-                    tv.setPadding(dp(12), dp(4), dp(12), dp(4));
-                    GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(themeColor(Theme.key_chat_serviceBackground, 0x66000000));
-                    bg.setCornerRadius(dp(14));
-                    tv.setBackground(bg);
+                    tv.setPadding(dp(14), dp(5), dp(14), dp(5));
+                    tv.setBackground(createM3Shape(androidx.core.graphics.ColorUtils.setAlphaComponent(dPal.surfaceContainerHigh, 232), 999, 999, dPal.outlineVariant));
                     wrap.addView(tv, LayoutHelper.createFrame(-2, -2, Gravity.CENTER));
                     return new RecyclerListView.Holder(wrap);
                 }
@@ -10746,9 +11138,11 @@ public class Main {
         @Override
         public View createView(final Context ctx) {
             final boolean ru = isRu();
+            final M3Palette pal = M3Palette.resolve(ctx);
             actionBar.setBackButtonImage(resolveDrawable("ic_ab_back"));
             actionBar.setAllowOverlayTitle(true);
             actionBar.setTitle(ru ? "Отложенные сообщения" : "Scheduled Messages");
+            styleM3ActionBar(actionBar, pal);
             actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
                 @Override
                 public void onItemClick(int id) {
@@ -10828,10 +11222,10 @@ public class Main {
                 if (wp != null) {
                     root.setBackgroundImage(wp, false);
                 } else {
-                    root.setBackgroundColor(themeColor(Theme.key_windowBackgroundGray, 0xFF151C24));
+                    root.setBackgroundColor(pal.surface);
                 }
             } catch (Throwable ignored) {
-                root.setBackgroundColor(themeColor(Theme.key_windowBackgroundGray, 0xFF151C24));
+                root.setBackgroundColor(pal.surface);
             }
 
             mainCol = new LinearLayout(ctx);
@@ -10927,6 +11321,9 @@ public class Main {
             listWrap.addView(listView, LayoutHelper.createFrameMatchParent());
 
             loadingView = new ProgressBar(ctx);
+            try {
+                loadingView.getIndeterminateDrawable().setColorFilter(pal.primary, PorterDuff.Mode.SRC_IN);
+            } catch (Throwable ignored) {}
             listWrap.addView(loadingView, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
 
             emptyCell = new ChatActionCell(ctx, false, getResourceProvider());
@@ -10937,22 +11334,22 @@ public class Main {
             editBanner = new LinearLayout(ctx);
             editBanner.setOrientation(LinearLayout.HORIZONTAL);
             editBanner.setGravity(Gravity.CENTER_VERTICAL);
-            editBanner.setBackgroundColor(themeColor(Theme.key_chat_messagePanelBackground, 0xFF1E2630));
-            editBanner.setPadding(dp(12), dp(6), dp(6), dp(6));
+            editBanner.setBackgroundColor(pal.surfaceContainer);
+            editBanner.setPadding(dp(12), dp(8), dp(8), dp(8));
             editBanner.setVisibility(View.GONE);
             View bar = new View(ctx);
-            bar.setBackgroundColor(themeColor(Theme.key_chat_topPanelLine, 0xFF4EA4F6));
-            editBanner.addView(bar, LayoutHelper.createLinear(2, 28, 0, 0, 10, 0));
+            bar.setBackground(createM3Shape(pal.primary, 999, 999, 0));
+            editBanner.addView(bar, LayoutHelper.createLinear(3, 28, 0, 0, 10, 0));
             LinearLayout bTexts = new LinearLayout(ctx);
             bTexts.setOrientation(LinearLayout.VERTICAL);
             TextView bTitle = new TextView(ctx);
             bTitle.setText(ru ? "Редактирование" : "Edit message");
             bTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
             bTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            bTitle.setTextColor(themeColor(Theme.key_chat_topPanelTitle, 0xFF4EA4F6));
+            bTitle.setTextColor(pal.primary);
             editBannerSub = new TextView(ctx);
             editBannerSub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
-            editBannerSub.setTextColor(themeColor(Theme.key_chat_topPanelMessage, Color.WHITE));
+            editBannerSub.setTextColor(pal.onSurface);
             editBannerSub.setSingleLine(true);
             editBannerSub.setEllipsize(TextUtils.TruncateAt.END);
             bTexts.addView(bTitle);
@@ -10962,10 +11359,12 @@ public class Main {
             closeEdit.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             int closeRes = resolveAnyDrawable("msg_close", "ic_close_white");
             if (closeRes != 0) closeEdit.setImageResource(closeRes);
-            closeEdit.setColorFilter(new PorterDuffColorFilter(themeColor(Theme.key_chat_topPanelClose, 0xFF8E99A4), PorterDuff.Mode.MULTIPLY));
+            closeEdit.setColorFilter(new PorterDuffColorFilter(pal.onSurfaceVariant, PorterDuff.Mode.SRC_IN));
+            closeEdit.setBackground(createM3Ripple(Color.TRANSPARENT, pal.rippleOnSurface, 999, 999, 0));
             closeEdit.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     exitEditMode();
                 }
             });
@@ -11903,6 +12302,7 @@ public class Main {
                         anonymousWallMessages.put(mo, Boolean.TRUE);
                     }
                     wallMessages.put(mo, Boolean.TRUE);
+                    hasWallMessages = true;
                     wallMessageOwners.put(mo, Long.valueOf(wallOwnerId));
                 }
             }
@@ -12006,7 +12406,10 @@ public class Main {
                 }
             }
             int code = conn.getResponseCode();
-            if (code >= 500 || code == 429) {
+            if ("POST".equals(method) && urlStr != null && urlStr.contains("/api/wall/settings")) {
+                lastSettingsJsonMs = 0L;
+            }
+            if (code >= 500) {
                 refreshServerUrlFromGithub(true);
             }
             try (InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream()) {
@@ -12145,15 +12548,11 @@ public class Main {
             int m = (clamped % 3600) / 60;
             int s = clamped % 60;
 
-            int textColor = themeColor(Theme.key_dialogTextBlack, 0xFF222222);
-            int subColor = themeColor(Theme.key_dialogTextGray3, 0xFF8E99A4);
-            int bgColor = themeColor(Theme.key_dialogBackground, 0xFFFFFFFF);
-            int btnBg = themeColor(Theme.key_featuredStickers_addButton, 0xFF3390EC);
-            int btnPressed = themeColor(Theme.key_featuredStickers_addButtonPressed, 0xFF2B7CD3);
-            int btnText = themeColor(Theme.key_featuredStickers_buttonText, 0xFFFFFFFF);
+            final M3Palette pal = M3Palette.resolve(ctx);
+            int textColor = pal.onSurface;
+            int subColor = pal.onSurfaceVariant;
 
             final BottomSheet sheet = new BottomSheet(ctx, false, rp);
-            sheet.setApplyBottomPadding(false);
 
             final NumberPicker dPicker = buildCooldownPicker(ctx, rp, 0, 30, d, false, textColor, isRu() ? "д" : "d");
             final NumberPicker hPicker = buildCooldownPicker(ctx, rp, 0, 23, h, true, textColor, isRu() ? "ч" : "h");
@@ -12164,13 +12563,22 @@ public class Main {
             container.setOrientation(LinearLayout.VERTICAL);
             container.setClipChildren(false);
             container.setClipToPadding(false);
+            container.setPadding(0, 0, 0, getM3NavBottom());
+            styleM3BottomSheet(sheet, container, pal);
+
+            View handle = createM3DragHandle(ctx, pal);
+            LinearLayout.LayoutParams hLp = LayoutHelper.createLinear(32, 4);
+            hLp.gravity = Gravity.CENTER_HORIZONTAL;
+            hLp.topMargin = dp(10);
+            hLp.bottomMargin = dp(4);
+            container.addView(handle, hLp);
 
             TextView titleView = new TextView(ctx);
             titleView.setText(isRu() ? "Время КД" : "Cooldown time");
             titleView.setTextColor(textColor);
             titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
             titleView.setTypeface(AndroidUtilities.bold());
-            container.addView(titleView, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 16, 22, 4));
+            container.addView(titleView, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 10, 22, 4));
 
             TextView subView = new TextView(ctx);
             subView.setText(isRu()
@@ -12207,16 +12615,18 @@ public class Main {
             TextView saveBtn = new TextView(ctx);
             saveBtn.setPadding(dp(34), 0, dp(34), 0);
             saveBtn.setGravity(Gravity.CENTER);
-            saveBtn.setTextColor(btnText);
+            saveBtn.setTextColor(pal.onPrimary);
             saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
             saveBtn.setTypeface(AndroidUtilities.bold());
-            saveBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(8), btnBg, btnPressed));
+            saveBtn.setAllCaps(false);
+            saveBtn.setBackground(createM3Ripple(pal.primary, pal.rippleOnPrimary, 999, 999, 0));
             saveBtn.setText(isRu() ? "Сохранить" : "Save");
             container.addView(saveBtn, LayoutHelper.createLinear(-1, 48, Gravity.LEFT | Gravity.BOTTOM, 16, 8, 16, 16));
 
             saveBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     long total = dPicker.getValue() * 86400L + hPicker.getValue() * 3600L
                             + mPicker.getValue() * 60L + sPicker.getValue();
                     final int secs = (int) Math.max(0, Math.min(total, 2592000L));
@@ -12252,8 +12662,6 @@ public class Main {
             });
 
             sheet.setCustomView(container);
-            sheet.setBackgroundColor(bgColor);
-            sheet.fixNavigationBar(bgColor);
             if (frag != null) {
                 frag.showDialog(sheet);
             } else {
@@ -12295,7 +12703,7 @@ public class Main {
     }
 
     private static void refreshCooldownWallCache() {
-        for (WallLayout wl : new ArrayList<>(layouts.values())) {
+        for (WallLayout wl : snapshotLayouts()) {
             try {
                 if (wl != null && wl.isAttachedToWindow()) wl.fetchWall();
             } catch (Throwable ignored) {
@@ -12780,15 +13188,17 @@ public class Main {
             @Override
             public void run() {
                 boolean ok = false;
-                for (int i = 0; i < 90 && ok == false; i++) {
+                for (int i = 0; i < 90 && !ok && !unloaded; i++) {
                     try {
                         Thread.sleep(2000L);
                     } catch (InterruptedException ie) {
                         break;
                     } catch (Throwable ignored) {
                     }
+                    if (unloaded) break;
                     try {
                         String raw = httpRequest("GET", SERVER_URL + "/api/auth/status?code=" + code, null, 0);
+                        if (unloaded) break;
                         JSONObject res = new JSONObject(raw);
                         if (res.optBoolean("confirmed", false)) {
                             final long uid = res.optLong("user_id", 0L);
@@ -12799,6 +13209,7 @@ public class Main {
                                 AndroidUtilities.runOnUIThread(new Runnable() {
                                     @Override
                                     public void run() {
+                                        if (unloaded) return;
                                         hideAuthProgress();
                                         clearMyWallsTokenPrompt();
                                         showAuthSuccess(frag);
@@ -12808,17 +13219,20 @@ public class Main {
                             }
                         } else if ("expired".equals(res.optString("error", ""))) {
                             break;
+                        } else if ("cooldown".equals(res.optString("error", ""))) {
+                            try { Thread.sleep(3000L); } catch (InterruptedException ie) { break; }
                         }
                     } catch (Throwable ignored) {
                     }
                 }
                 authPolling = false;
                 hideAuthProgress();
-                if (!ok) {
+                if (!ok && !unloaded) {
                     authPromptShown = false;
                     AndroidUtilities.runOnUIThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (unloaded) return;
                             showBulletin(frag, isRu()
                                     ? "\u274c \u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0430\u0432\u0442\u043e\u0440\u0438\u0437\u043e\u0432\u0430\u0442\u044c\u0441\u044f"
                                     : "\u274c Authorization failed");
@@ -12834,7 +13248,7 @@ public class Main {
     }
 
     private static void refreshAllWalls() {
-        for (WallLayout wl : new ArrayList<>(layouts.values())) {
+        for (WallLayout wl : snapshotLayouts()) {
             try {
                 if (wl != null && wl.isAttachedToWindow()) wl.fetchWall();
             } catch (Throwable ignored) {
@@ -12879,7 +13293,7 @@ public class Main {
                                     wl.viewerHasSpecial = finalHasSpecial;
                                 }
                             }
-                            for (WallLayout wl : new ArrayList<>(layouts.values())) {
+                            for (WallLayout wl : snapshotLayouts()) {
                                 if (wl != null && wl.account == account) {
                                     wl.viewerHasSpecial = finalHasSpecial;
                                 }
@@ -12940,22 +13354,29 @@ public class Main {
                     final Theme.ResourcesProvider rp = frag.getResourceProvider();
                     final boolean ru = isRu();
                     final long selfId = getClientUserId();
-                    final int textColor = themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
-                    final int subColor = themeColor(Theme.key_dialogTextGray3, 0xFF8E99A4);
-                    final int accentColor = themeColor(Theme.key_featuredStickers_addButton, 0xFF4EA4F6);
-                    final int btnText = themeColor(Theme.key_featuredStickers_buttonText, 0xFFFFFFFF);
+                    final M3Palette pal = M3Palette.resolve(ctx);
+                    final int textColor = pal.onSurface;
+                    final int subColor = pal.onSurfaceVariant;
 
                     final BottomSheet sheet = new BottomSheet(ctx, false, rp);
-                    sheet.setApplyBottomPadding(false);
                     LinearLayout col = new LinearLayout(ctx);
                     col.setOrientation(LinearLayout.VERTICAL);
+                    col.setPadding(0, 0, 0, getM3NavBottom());
+                    styleM3BottomSheet(sheet, col, pal);
+
+                    View handle = createM3DragHandle(ctx, pal);
+                    LinearLayout.LayoutParams hLp = LayoutHelper.createLinear(32, 4);
+                    hLp.gravity = Gravity.CENTER_HORIZONTAL;
+                    hLp.topMargin = dp(10);
+                    hLp.bottomMargin = dp(4);
+                    col.addView(handle, hLp);
 
                     TextView title = new TextView(ctx);
                     title.setText(ru ? "Лимит одинаковых подряд" : "Max consecutive duplicates");
                     title.setTextColor(textColor);
                     title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
                     title.setTypeface(AndroidUtilities.bold());
-                    col.addView(title, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 16, 22, 4));
+                    col.addView(title, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 10, 22, 4));
 
                     TextView sub = new TextView(ctx);
                     sub.setText(ru ? "Выберите ползунком (2–20) или введите вручную (2–50):" : "Choose with slider (2–20) or enter manually (2–50):");
@@ -12967,12 +13388,19 @@ public class Main {
                     et.setInputType(InputType.TYPE_CLASS_NUMBER);
                     et.setText("2");
                     et.setTextColor(textColor);
+                    et.setHintTextColor(subColor);
                     et.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
                     et.setGravity(Gravity.CENTER_HORIZONTAL);
-                    col.addView(et, LayoutHelper.createLinear(-1, -2, 22, 0, 22, 8));
+                    et.setPadding(dp(14), dp(12), dp(14), dp(12));
+                    et.setBackground(createM3Shape(pal.surfaceContainerHigh, 12, 12, pal.outlineVariant));
+                    col.addView(et, LayoutHelper.createLinear(-1, -2, 22, 0, 22, 12));
 
                     final android.widget.SeekBar sb = new android.widget.SeekBar(ctx);
                     sb.setMax(18);
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        sb.setProgressTintList(ColorStateList.valueOf(pal.primary));
+                        sb.setThumbTintList(ColorStateList.valueOf(pal.primary));
+                    }
                     sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
                         @Override
                         public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
@@ -12989,14 +13417,16 @@ public class Main {
 
                     TextView saveBtn = new TextView(ctx);
                     saveBtn.setText(ru ? "Сохранить" : "Save");
-                    saveBtn.setTextColor(btnText);
+                    saveBtn.setTextColor(pal.onPrimary);
                     saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
                     saveBtn.setTypeface(AndroidUtilities.bold());
+                    saveBtn.setAllCaps(false);
                     saveBtn.setGravity(Gravity.CENTER);
-                    saveBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(8), accentColor, accentColor));
+                    saveBtn.setBackground(createM3Ripple(pal.primary, pal.rippleOnPrimary, 999, 999, 0));
                     saveBtn.setOnClickListener(new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
+                            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                             int val = 2;
                             try { val = Integer.parseInt(et.getText().toString().trim()); } catch (Throwable ignored) {}
                             final int finalVal = Math.max(2, Math.min(50, val));
@@ -13059,22 +13489,29 @@ public class Main {
                     final Theme.ResourcesProvider rp = frag.getResourceProvider();
                     final boolean ru = isRu();
                     final long selfId = getClientUserId();
-                    final int textColor = themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
-                    final int subColor = themeColor(Theme.key_dialogTextGray3, 0xFF8E99A4);
-                    final int accentColor = themeColor(Theme.key_featuredStickers_addButton, 0xFF4EA4F6);
-                    final int btnText = themeColor(Theme.key_featuredStickers_buttonText, 0xFFFFFFFF);
+                    final M3Palette pal = M3Palette.resolve(ctx);
+                    final int textColor = pal.onSurface;
+                    final int subColor = pal.onSurfaceVariant;
 
                     final BottomSheet sheet = new BottomSheet(ctx, false, rp);
-                    sheet.setApplyBottomPadding(false);
                     LinearLayout col = new LinearLayout(ctx);
                     col.setOrientation(LinearLayout.VERTICAL);
+                    col.setPadding(0, 0, 0, getM3NavBottom());
+                    styleM3BottomSheet(sheet, col, pal);
+
+                    View handle = createM3DragHandle(ctx, pal);
+                    LinearLayout.LayoutParams hLp = LayoutHelper.createLinear(32, 4);
+                    hLp.gravity = Gravity.CENTER_HORIZONTAL;
+                    hLp.topMargin = dp(10);
+                    hLp.bottomMargin = dp(4);
+                    col.addView(handle, hLp);
 
                     TextView title = new TextView(ctx);
                     title.setText(ru ? "Окно времени (КД)" : "Time window (cooldown)");
                     title.setTextColor(textColor);
                     title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
                     title.setTypeface(AndroidUtilities.bold());
-                    col.addView(title, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 16, 22, 4));
+                    col.addView(title, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 10, 22, 4));
 
                     TextView sub = new TextView(ctx);
                     sub.setText(ru ? "Введите в минутах (напр. 60 = 1 час, 1440 = 24 часа, 0 = без КД):" : "Enter in minutes (e.g. 60 = 1h, 1440 = 24h, 0 = no limit):");
@@ -13086,20 +13523,25 @@ public class Main {
                     et.setInputType(InputType.TYPE_CLASS_NUMBER);
                     et.setText("60");
                     et.setTextColor(textColor);
+                    et.setHintTextColor(subColor);
                     et.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
                     et.setGravity(Gravity.CENTER_HORIZONTAL);
+                    et.setPadding(dp(14), dp(12), dp(14), dp(12));
+                    et.setBackground(createM3Shape(pal.surfaceContainerHigh, 12, 12, pal.outlineVariant));
                     col.addView(et, LayoutHelper.createLinear(-1, -2, 22, 0, 22, 16));
 
                     TextView saveBtn = new TextView(ctx);
                     saveBtn.setText(ru ? "Сохранить" : "Save");
-                    saveBtn.setTextColor(btnText);
+                    saveBtn.setTextColor(pal.onPrimary);
                     saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
                     saveBtn.setTypeface(AndroidUtilities.bold());
+                    saveBtn.setAllCaps(false);
                     saveBtn.setGravity(Gravity.CENTER);
-                    saveBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(8), accentColor, accentColor));
+                    saveBtn.setBackground(createM3Ripple(pal.primary, pal.rippleOnPrimary, 999, 999, 0));
                     saveBtn.setOnClickListener(new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
+                            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                             int mins = 60;
                             try { mins = Integer.parseInt(et.getText().toString().trim()); } catch (Throwable ignored) {}
                             final int finalSec = Math.max(0, Math.min(10080, mins)) * 60;
@@ -13346,18 +13788,252 @@ public class Main {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Material Design 3 (M3 / Material You) Semantic Color Tokens & Helpers
+    // Supports Android 12+ Dynamic Color with tonal M3 Light/Dark fallbacks
+    // ------------------------------------------------------------------
+
+    public static class M3Palette {
+        public final boolean dark;
+        public final int surface;
+        public final int surfaceContainerLow;
+        public final int surfaceContainer;
+        public final int surfaceContainerHigh;
+        public final int surfaceContainerHighest;
+
+        public final int primary;
+        public final int onPrimary;
+        public final int primaryContainer;
+        public final int onPrimaryContainer;
+
+        public final int secondaryContainer;
+        public final int onSecondaryContainer;
+
+        public final int onSurface;
+        public final int onSurfaceVariant;
+        public final int outline;
+        public final int outlineVariant;
+
+        public final int error;
+        public final int errorContainer;
+        public final int onErrorContainer;
+
+        public final int rippleOnSurface;
+        public final int rippleOnPrimary;
+        public final int rippleOnError;
+
+        private static int getSysColor(Context ctx, String name, int fallback) {
+            if (ctx != null && Build.VERSION.SDK_INT >= 31) {
+                try {
+                    int id = ctx.getResources().getIdentifier(name, "color", "android");
+                    if (id != 0) {
+                        return ctx.getColor(id);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return fallback;
+        }
+
+        private static int blend(int color1, int color2, float ratio) {
+            float inv = 1.0f - ratio;
+            int r = (int) (Color.red(color1) * inv + Color.red(color2) * ratio);
+            int g = (int) (Color.green(color1) * inv + Color.green(color2) * ratio);
+            int b = (int) (Color.blue(color1) * inv + Color.blue(color2) * ratio);
+            return Color.rgb(Math.min(255, Math.max(0, r)), Math.min(255, Math.max(0, g)), Math.min(255, Math.max(0, b)));
+        }
+
+        public static M3Palette resolve(Context ctx) {
+            boolean isDark = false;
+            try {
+                isDark = Theme.isCurrentThemeDark();
+            } catch (Throwable ignored) {
+                int bg = themeColor(Theme.key_windowBackgroundWhite, 0xFF191C20);
+                double lum = (0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)) / 255.0;
+                isDark = lum < 0.5;
+            }
+            return new M3Palette(ctx != null ? ctx : ApplicationLoader.applicationContext, isDark);
+        }
+
+        private M3Palette(Context ctx, boolean isDark) {
+            this.dark = isDark;
+            if (isDark) {
+                int n900 = getSysColor(ctx, "system_neutral1_900", 0xFF191C20);
+                int n800 = getSysColor(ctx, "system_neutral1_800", 0xFF2E3135);
+                int n1000 = getSysColor(ctx, "system_neutral1_1000", 0xFF0C0E12);
+                int n100 = getSysColor(ctx, "system_neutral1_100", 0xFFE2E2E9);
+                int nv200 = getSysColor(ctx, "system_neutral2_200", 0xFFC4C6D0);
+                int nv400 = getSysColor(ctx, "system_neutral2_400", 0xFF8E9099);
+                int nv700 = getSysColor(ctx, "system_neutral2_700", 0xFF44474F);
+
+                this.surface = blend(n900, n1000, 0.55f);
+                this.surfaceContainerLow = blend(n900, n1000, 0.25f);
+                this.surfaceContainer = n900;
+                this.surfaceContainerHigh = blend(n900, n800, 0.45f);
+                this.surfaceContainerHighest = blend(n900, n800, 0.85f);
+
+                this.primary = getSysColor(ctx, "system_accent1_200", 0xFFB0C6FF);
+                this.onPrimary = getSysColor(ctx, "system_accent1_800", 0xFF002D6E);
+                this.primaryContainer = getSysColor(ctx, "system_accent1_700", 0xFF28437F);
+                this.onPrimaryContainer = getSysColor(ctx, "system_accent1_100", 0xFFD9E2FF);
+
+                this.secondaryContainer = getSysColor(ctx, "system_accent2_700", 0xFF3E4759);
+                this.onSecondaryContainer = getSysColor(ctx, "system_accent2_100", 0xFFDAE2F9);
+
+                this.onSurface = n100;
+                this.onSurfaceVariant = nv200;
+                this.outline = nv400;
+                this.outlineVariant = nv700;
+
+                this.error = 0xFFFFB4AB;
+                this.errorContainer = 0xFF93000A;
+                this.onErrorContainer = 0xFFFFDAD6;
+
+                this.rippleOnSurface = 0x24FFFFFF;
+                this.rippleOnPrimary = 0x33000000;
+                this.rippleOnError = 0x33FF897D;
+            } else {
+                int n10 = getSysColor(ctx, "system_neutral1_10", 0xFFFBFBFF);
+                int n50 = getSysColor(ctx, "system_neutral1_50", 0xFFF0F1F8);
+                int n100 = getSysColor(ctx, "system_neutral1_100", 0xFFE3E5EE);
+                int n900 = getSysColor(ctx, "system_neutral1_900", 0xFF1A1B20);
+                int nv700 = getSysColor(ctx, "system_neutral2_700", 0xFF45464F);
+                int nv500 = getSysColor(ctx, "system_neutral2_500", 0xFF757780);
+                int nv200 = getSysColor(ctx, "system_neutral2_200", 0xFFC5C6D0);
+
+                this.surface = blend(n10, n50, 0.25f);
+                this.surfaceContainerLow = blend(n10, n50, 0.55f);
+                this.surfaceContainer = n50;
+                this.surfaceContainerHigh = blend(n50, n100, 0.50f);
+                this.surfaceContainerHighest = n100;
+
+                this.primary = getSysColor(ctx, "system_accent1_600", 0xFF3E5AA9);
+                this.onPrimary = 0xFFFDFDFF;
+                this.primaryContainer = getSysColor(ctx, "system_accent1_100", 0xFFD9E2FF);
+                this.onPrimaryContainer = getSysColor(ctx, "system_accent1_900", 0xFF001945);
+
+                this.secondaryContainer = getSysColor(ctx, "system_accent2_100", 0xFFDAE2F9);
+                this.onSecondaryContainer = getSysColor(ctx, "system_accent2_900", 0xFF131C2B);
+
+                this.onSurface = n900;
+                this.onSurfaceVariant = nv700;
+                this.outline = nv500;
+                this.outlineVariant = nv200;
+
+                this.error = 0xFFBA1A1A;
+                this.errorContainer = 0xFFFFDAD6;
+                this.onErrorContainer = 0xFF410002;
+
+                this.rippleOnSurface = 0x1A000000;
+                this.rippleOnPrimary = 0x33FFFFFF;
+                this.rippleOnError = 0x26BA1A1A;
+            }
+        }
+    }
+
+    public static Drawable createM3Ripple(int bgColor, int rippleColor, float topRadiusDp, float bottomRadiusDp, int strokeColor) {
+        float tR = AndroidUtilities.dp(topRadiusDp);
+        float bR = AndroidUtilities.dp(bottomRadiusDp);
+        float[] radii = new float[] { tR, tR, tR, tR, bR, bR, bR, bR };
+
+        GradientDrawable content = new GradientDrawable();
+        content.setColor(bgColor);
+        content.setCornerRadii(radii);
+        if (strokeColor != 0) {
+            content.setStroke(Math.max(1, AndroidUtilities.dp(1)), strokeColor);
+        }
+
+        if (Build.VERSION.SDK_INT >= 21) {
+            GradientDrawable mask = new GradientDrawable();
+            mask.setColor(0xFFFFFFFF);
+            mask.setCornerRadii(radii);
+            return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
+        }
+        return content;
+    }
+
+    public static GradientDrawable createM3Shape(int bgColor, float topRadiusDp, float bottomRadiusDp, int strokeColor) {
+        float tR = AndroidUtilities.dp(topRadiusDp);
+        float bR = AndroidUtilities.dp(bottomRadiusDp);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadii(new float[] { tR, tR, tR, tR, bR, bR, bR, bR });
+        if (strokeColor != 0) {
+            gd.setStroke(Math.max(1, AndroidUtilities.dp(1)), strokeColor);
+        }
+        return gd;
+    }
+
+    private static View createM3DragHandle(Context ctx, M3Palette pal) {
+        View handle = new View(ctx);
+        handle.setBackground(createM3Shape(pal.outlineVariant, 999, 999, 0));
+        return handle;
+    }
+
+    private static int getM3NavBottom() {
+        try {
+            return Math.max(0, AndroidUtilities.navigationBarHeight);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static void styleM3ActionBar(ActionBar ab, M3Palette pal) {
+        if (ab == null || pal == null) return;
+        try {
+            ab.setBackgroundColor(pal.surface);
+            ab.setTitleColor(pal.onSurface);
+            ab.setSubtitleColor(pal.onSurfaceVariant);
+            ab.setItemsColor(pal.onSurface, false);
+            ab.setItemsBackgroundColor(pal.surfaceContainerHigh, false);
+            ab.setCastShadows(false);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void styleM3BottomSheet(BottomSheet sheet, View root, M3Palette pal) {
+        if (pal == null) return;
+        if (root != null) {
+            root.setBackground(createM3Shape(pal.surfaceContainerLow, 28, 0, 0));
+            if (Build.VERSION.SDK_INT >= 21) {
+                root.setElevation(0f);
+            }
+        }
+        if (sheet != null) {
+            try {
+                sheet.setApplyBottomPadding(false);
+                sheet.setBackgroundColor(pal.surfaceContainerLow);
+                sheet.fixNavigationBar(pal.surfaceContainerLow);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static Field findField(Class<?> cls, String name) {
+        if (cls == null || name == null) return null;
+        java.util.concurrent.ConcurrentHashMap<String, Object> byName = FIELD_CACHE.get(cls);
+        if (byName != null) {
+            Object cached = byName.get(name);
+            if (cached != null) {
+                return cached == NO_FIELD ? null : (Field) cached;
+            }
+        }
+        Field found = null;
         Class<?> cur = cls;
         while (cur != null && cur != Object.class) {
             try {
                 Field f = cur.getDeclaredField(name);
                 f.setAccessible(true);
-                return f;
+                found = f;
+                break;
             } catch (NoSuchFieldException ignored) {
                 cur = cur.getSuperclass();
             }
         }
-        return null;
+        if (byName == null) {
+            java.util.concurrent.ConcurrentHashMap<String, Object> created = new java.util.concurrent.ConcurrentHashMap<>();
+            java.util.concurrent.ConcurrentHashMap<String, Object> existing = FIELD_CACHE.putIfAbsent(cls, created);
+            byName = existing != null ? existing : created;
+        }
+        byName.put(name, found != null ? found : NO_FIELD);
+        return found;
     }
 
     private static boolean isVersionNewer(String latest, String current) {
@@ -13481,7 +14157,7 @@ public class Main {
                                             if (finalOk) {
                                                 clearWallCacheForTarget(ApplicationLoader.applicationContext, selfId);
                                                 showBulletin(frag, isRu() ? "🗑 Стена очищена" : "🗑 Wall cleared");
-                                                for (WallLayout wl : layouts.values()) {
+                                                for (WallLayout wl : snapshotLayouts()) {
                                                     if (wl != null && wl.dialogId == selfId) {
                                                         wl.fetchWall();
                                                     }
@@ -13639,7 +14315,7 @@ public class Main {
                 return true;
             }
         }
-        for (WallLayout wl : new ArrayList<>(layouts.values())) {
+        for (WallLayout wl : snapshotLayouts()) {
             if (wl != null && wl.account == account && wl.viewerHasSpecial) {
                 return true;
             }
@@ -13923,17 +14599,33 @@ public class Main {
             container.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             final File cacheFile = new File(appCtx.getCacheDir(), "exterawall_settings_banner.png");
-            if (settingsBannerBitmap == null && cacheFile.exists() && cacheFile.length() > 0) {
-                try {
-                    Bitmap cached = BitmapFactory.decodeFile(cacheFile.getAbsolutePath());
-                    if (cached != null) {
-                        settingsBannerBitmap = cached;
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
             if (settingsBannerBitmap != null) {
                 iv.setImageBitmap(settingsBannerBitmap);
+            } else {
+                netPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (unloaded || !cacheFile.exists() || cacheFile.length() <= 0) return;
+                            final Bitmap cached = BitmapFactory.decodeFile(cacheFile.getAbsolutePath());
+                            if (cached != null && !unloaded) {
+                                if (settingsBannerBitmap == null) {
+                                    settingsBannerBitmap = cached;
+                                }
+                                final Bitmap toShow = settingsBannerBitmap != null ? settingsBannerBitmap : cached;
+                                AndroidUtilities.runOnUIThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (!unloaded && iv.getDrawable() == null) {
+                                            iv.setImageBitmap(toShow);
+                                        }
+                                    }
+                                });
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
             }
 
             if (isRulesAccepted() && (!settingsBannerSynced || settingsBannerBitmap == null)) {
@@ -14106,7 +14798,7 @@ public class Main {
     private static String extractPolicy(JSONObject res) {
         if (res == null) return null;
         String wp = res.optString("write_policy", "");
-        if ("contacts".equals(wp) || "nobody".equals(wp) || "all".equals(wp)) return wp;
+        if ("whitelist".equals(wp) || "contacts".equals(wp) || "nobody".equals(wp) || "all".equals(wp)) return wp;
         return res.optBoolean("is_open", true) ? "all" : "nobody";
     }
 
@@ -14160,7 +14852,7 @@ public class Main {
                         wl.applyAnonymousPolicy(enabled);
                     }
                 }
-                for (WallLayout wl : new ArrayList<>(layouts.values())) {
+                for (WallLayout wl : snapshotLayouts()) {
                     if (wl != null && wl.account == account && wl.dialogId == selfId) {
                         wl.applyAnonymousPolicy(enabled);
                     }
@@ -14186,9 +14878,17 @@ public class Main {
         final int account = UserConfig.selectedAccount;
         final long selfId = getClientUserId(account);
         if (selfId <= 0) return "";
+        long nowMs = SystemClock.elapsedRealtime();
+        if (selfId == lastSettingsJsonUid && lastSettingsJson != null && !lastSettingsJson.isEmpty()
+                && (nowMs - lastSettingsJsonMs) < 5000L) {
+            return lastSettingsJson;
+        }
         try {
             String raw = httpRequest("GET", SERVER_URL + "/api/wall/settings", null, selfId);
             if (raw != null && !raw.isEmpty()) {
+                lastSettingsJson = raw;
+                lastSettingsJsonUid = selfId;
+                lastSettingsJsonMs = SystemClock.elapsedRealtime();
                 try {
                     JSONObject res = new JSONObject(raw);
                     if (res.optBoolean("ok", false)) {
@@ -14209,7 +14909,7 @@ public class Main {
                                             wl.viewerHasSpecial = hs;
                                         }
                                     }
-                                    for (WallLayout wl : new ArrayList<>(layouts.values())) {
+                                    for (WallLayout wl : snapshotLayouts()) {
                                         if (wl != null && wl.account == account) {
                                             wl.viewerHasSpecial = hs;
                                         }
@@ -14388,16 +15088,23 @@ public class Main {
     private static void openAddByIdDialog(final BaseFragment frag, final long selfId, final boolean isWhitelist) {
         if (frag == null || frag.getParentActivity() == null) return;
         final boolean ru = isRu();
-        AlertDialog.Builder addB = new AlertDialog.Builder(frag.getParentActivity());
+        final Context dCtx = frag.getParentActivity();
+        final M3Palette pal = M3Palette.resolve(dCtx);
+        AlertDialog.Builder addB = new AlertDialog.Builder(dCtx);
         addB.setTitle(isWhitelist ? (ru ? "Добавить в белый список" : "Add to whitelist") : (ru ? "Добавить в чёрный список" : "Add to blocklist"));
-        final EditText input = new EditText(frag.getParentActivity());
+        LinearLayout wrap = new LinearLayout(dCtx);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(8), dp(20), dp(4));
+        final EditText input = new EditText(dCtx);
         input.setHint(ru ? "Введите ID пользователя" : "Enter user ID");
-        input.setTextColor(themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF));
-        input.setHintTextColor(themeColor(Theme.key_dialogTextHint, 0xFF8E99A4));
+        input.setTextColor(pal.onSurface);
+        input.setHintTextColor(pal.onSurfaceVariant);
         input.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
-        input.setPadding(dp(18), dp(12), dp(18), dp(12));
+        input.setPadding(dp(14), dp(12), dp(14), dp(12));
+        input.setBackground(createM3Shape(pal.surfaceContainerHigh, 12, 12, pal.outlineVariant));
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
-        addB.setView(input);
+        wrap.addView(input, LayoutHelper.createLinear(-1, -2));
+        addB.setView(wrap);
         addB.setPositiveButton(ru ? "Добавить" : "Add", new AlertDialog.OnButtonClickListener() {
             @Override
             public void onClick(AlertDialog d2, int w2) {
@@ -14443,39 +15150,35 @@ public class Main {
 
             final boolean ru = isRu();
             final long selfId = getClientUserId();
-            final int cardBg = themeColor(Theme.key_windowBackgroundWhite, 0xFF1F242B);
-            final int inputBg = themeColor(Theme.key_windowBackgroundGray, 0xFF282E36);
-            final int textColor = themeColor(Theme.key_dialogTextBlack, 0xFFFFFFFF);
-            final int subColor = themeColor(Theme.key_dialogTextGray2, 0xFF8A949E);
-            final int hintColor = themeColor(Theme.key_dialogTextHint, 0xFF7D8894);
-            final int accentColor = themeColor(Theme.key_featuredStickers_addButton, 0xFF3390EC);
+            final M3Palette pal = M3Palette.resolve(uiCtx);
+            final int cardBg = pal.surfaceContainer;
+            final int inputBg = pal.surfaceContainerHigh;
+            final int textColor = pal.onSurface;
+            final int subColor = pal.onSurfaceVariant;
+            final int hintColor = pal.onSurfaceVariant;
+            final int accentColor = pal.primary;
 
-            double lum = (0.299 * Color.red(cardBg) + 0.587 * Color.green(cardBg) + 0.114 * Color.blue(cardBg)) / 255.0;
-            final boolean isDark = lum < 0.5;
-            final int cardOutline = isDark ? 0x20FFFFFF : 0x16000000;
-            final int inputStrokeIdle = isDark ? 0x28FFFFFF : 0x22000000;
-            final int tonalRowBg = Color.argb(isDark ? 0x20 : 0x12, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor));
-            final int badgeBg = Color.argb(isDark ? 0x2E : 0x1A, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor));
-            final int emptyBg = isDark ? 0x14FFFFFF : 0x0B000000;
-            final int dangerRed = 0xFFE53935;
-            final int dangerContainerBg = isDark ? 0x2CE53935 : 0x18E53935;
-            final int rippleOnAccent = 0x38FFFFFF;
-            final int rippleOnDanger = 0x2CE53935;
+            final int cardOutline = pal.outlineVariant;
+            final int inputStrokeIdle = pal.outlineVariant;
+            final int tonalRowBg = pal.surfaceContainerHigh;
+            final int badgeBg = pal.primaryContainer;
+            final int emptyBg = pal.surfaceContainerHigh;
+            final int dangerRed = pal.onErrorContainer;
+            final int dangerContainerBg = pal.errorContainer;
+            final int rippleOnAccent = pal.rippleOnPrimary;
+            final int rippleOnDanger = pal.rippleOnError;
 
             final LinearLayout root = new LinearLayout(uiCtx);
             root.setOrientation(LinearLayout.VERTICAL);
             root.setLayoutParams(new RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            root.setPadding(dp(16), dp(12), dp(16), dp(4));
+            root.setPadding(dp(16), dp(12), dp(16), dp(16) + getM3NavBottom());
             root.setClipToPadding(false);
 
             // MD3 Card 1: Input expression
             LinearLayout addCard = new LinearLayout(uiCtx);
             addCard.setOrientation(LinearLayout.VERTICAL);
-            GradientDrawable addCardBg = new GradientDrawable();
-            addCardBg.setCornerRadius(dp(24));
-            addCardBg.setColor(cardBg);
-            addCardBg.setStroke(Math.max(1, dp(1)), cardOutline);
-            addCard.setBackground(addCardBg);
+            addCard.setBackground(createM3Shape(cardBg, 24, 24, cardOutline));
+            if (Build.VERSION.SDK_INT >= 21) addCard.setElevation(0f);
             addCard.setPadding(dp(18), dp(16), dp(18), dp(18));
 
             TextView addTitle = new TextView(uiCtx);
@@ -14492,10 +15195,7 @@ public class Main {
             inputRow.setGravity(Gravity.CENTER_VERTICAL);
 
             final EditText edit = new EditText(uiCtx);
-            final GradientDrawable editBg = new GradientDrawable();
-            editBg.setCornerRadius(dp(16));
-            editBg.setColor(inputBg);
-            editBg.setStroke(Math.max(1, dp(1)), inputStrokeIdle);
+            final GradientDrawable editBg = createM3Shape(inputBg, 12, 12, inputStrokeIdle);
             edit.setBackground(editBg);
             edit.setTextColor(textColor);
             edit.setHintTextColor(hintColor);
@@ -14516,19 +15216,12 @@ public class Main {
             inputRow.addView(edit, editLp);
 
             final TextView addBtn = new TextView(uiCtx);
-            GradientDrawable btnShape = new GradientDrawable();
-            btnShape.setCornerRadius(dp(22));
-            btnShape.setColor(accentColor);
-            if (Build.VERSION.SDK_INT >= 21) {
-                addBtn.setBackground(new android.graphics.drawable.RippleDrawable(
-                        android.content.res.ColorStateList.valueOf(rippleOnAccent), btnShape, null));
-            } else {
-                addBtn.setBackground(btnShape);
-            }
+            addBtn.setBackground(createM3Ripple(accentColor, rippleOnAccent, 999, 999, 0));
             addBtn.setText(ru ? "Добавить" : "Add");
-            addBtn.setTextColor(Color.WHITE);
+            addBtn.setTextColor(pal.onPrimary);
             addBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
             addBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            addBtn.setAllCaps(false);
             addBtn.setGravity(Gravity.CENTER);
             addBtn.setMinimumHeight(dp(44));
             addBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
@@ -14545,11 +15238,8 @@ public class Main {
             // MD3 Card 2: Blocked words container
             final LinearLayout listCard = new LinearLayout(uiCtx);
             listCard.setOrientation(LinearLayout.VERTICAL);
-            GradientDrawable listCardBg = new GradientDrawable();
-            listCardBg.setCornerRadius(dp(24));
-            listCardBg.setColor(cardBg);
-            listCardBg.setStroke(Math.max(1, dp(1)), cardOutline);
-            listCard.setBackground(listCardBg);
+            listCard.setBackground(createM3Shape(cardBg, 24, 24, cardOutline));
+            if (Build.VERSION.SDK_INT >= 21) listCard.setElevation(0f);
             listCard.setClipToPadding(false);
 
             android.animation.LayoutTransition cardLt = new android.animation.LayoutTransition();
@@ -14573,11 +15263,8 @@ public class Main {
             listHeader.addView(listTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             final TextView countBadge = new TextView(uiCtx);
-            GradientDrawable badgeShape = new GradientDrawable();
-            badgeShape.setCornerRadius(dp(12));
-            badgeShape.setColor(badgeBg);
-            countBadge.setBackground(badgeShape);
-            countBadge.setTextColor(accentColor);
+            countBadge.setBackground(createM3Shape(badgeBg, 999, 999, 0));
+            countBadge.setTextColor(pal.onPrimaryContainer);
             countBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
             countBadge.setTypeface(Typeface.DEFAULT_BOLD);
             countBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
@@ -14606,10 +15293,7 @@ public class Main {
 
             // Empty state pill
             final TextView emptyView = new TextView(uiCtx);
-            GradientDrawable emptyShape = new GradientDrawable();
-            emptyShape.setCornerRadius(dp(16));
-            emptyShape.setColor(emptyBg);
-            emptyView.setBackground(emptyShape);
+            emptyView.setBackground(createM3Shape(emptyBg, 20, 20, 0));
             emptyView.setText(ru
                     ? "Список пуст. Сообщения на вашей стене сейчас не фильтруются."
                     : "List is empty. Posts on your wall are currently not filtered.");
@@ -14639,19 +15323,12 @@ public class Main {
 
             // MD3 tonal destructive clear button
             final TextView clearBtn = new TextView(uiCtx);
-            GradientDrawable clearShape = new GradientDrawable();
-            clearShape.setCornerRadius(dp(20));
-            clearShape.setColor(dangerContainerBg);
-            if (Build.VERSION.SDK_INT >= 21) {
-                clearBtn.setBackground(new android.graphics.drawable.RippleDrawable(
-                        android.content.res.ColorStateList.valueOf(rippleOnDanger), clearShape, null));
-            } else {
-                clearBtn.setBackground(clearShape);
-            }
+            clearBtn.setBackground(createM3Ripple(dangerContainerBg, rippleOnDanger, 999, 999, 0));
             clearBtn.setText(ru ? "Очистить весь список" : "Clear all");
             clearBtn.setTextColor(dangerRed);
             clearBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
             clearBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            clearBtn.setAllCaps(false);
             clearBtn.setGravity(Gravity.CENTER);
             clearBtn.setMinimumHeight(dp(44));
             clearBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
@@ -14747,19 +15424,13 @@ public class Main {
                     row.setGravity(Gravity.CENTER_VERTICAL);
                     row.setMinimumHeight(dp(50));
                     row.setPadding(dp(14), dp(10), dp(10), dp(10));
-                    GradientDrawable rowBg = new GradientDrawable();
-                    rowBg.setCornerRadius(dp(16));
-                    rowBg.setColor(tonalRowBg);
-                    row.setBackground(rowBg);
+                    row.setBackground(createM3Shape(tonalRowBg, 20, 20, 0));
                     LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                     rowLp.bottomMargin = dp(8);
                     row.setLayoutParams(rowLp);
 
                     View dot = new View(uiCtx);
-                    GradientDrawable dotBg = new GradientDrawable();
-                    dotBg.setShape(GradientDrawable.OVAL);
-                    dotBg.setColor(accentColor);
-                    dot.setBackground(dotBg);
+                    dot.setBackground(createM3Shape(accentColor, 999, 999, 0));
                     LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
                     dotLp.rightMargin = dp(12);
                     row.addView(dot, dotLp);
@@ -14773,15 +15444,7 @@ public class Main {
                     row.addView(wordTv, wordLp);
 
                     final TextView rmBtn = new TextView(uiCtx);
-                    GradientDrawable rmShape = new GradientDrawable();
-                    rmShape.setCornerRadius(dp(17));
-                    rmShape.setColor(dangerContainerBg);
-                    if (Build.VERSION.SDK_INT >= 21) {
-                        rmBtn.setBackground(new android.graphics.drawable.RippleDrawable(
-                                android.content.res.ColorStateList.valueOf(rippleOnDanger), rmShape, null));
-                    } else {
-                        rmBtn.setBackground(rmShape);
-                    }
+                    rmBtn.setBackground(createM3Ripple(dangerContainerBg, rippleOnDanger, 999, 999, 0));
                     rmBtn.setText("✕");
                     rmBtn.setTextColor(dangerRed);
                     rmBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
@@ -14794,6 +15457,7 @@ public class Main {
                         @Override
                         public void onClick(View v) {
                             if (removing[0]) return;
+                            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                             removing[0] = true;
                             words.remove(word);
                             modified[0] = true;
@@ -14829,6 +15493,7 @@ public class Main {
             clearBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     BaseFragment f = LaunchActivity.getSafeLastFragment();
                     Context dCtx = (f != null && f.getParentActivity() != null) ? f.getParentActivity() : uiCtx;
                     AlertDialog.Builder cb = new AlertDialog.Builder(dCtx);
@@ -14938,6 +15603,7 @@ public class Main {
             addBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     submitAdd.run();
                 }
             });
@@ -15252,9 +15918,27 @@ public class Main {
         }
     }
 
+    private static void putMemWallCache(String key, String value) {
+        if (key == null || value == null) return;
+        if (memWallCache.size() >= 64 && !memWallCache.containsKey(key)) {
+            memWallCache.clear();
+        }
+        memWallCache.put(key, value);
+    }
+
+    private static void putResolvedHashDoc(String key, Object doc) {
+        if (key == null || doc == null) return;
+        if (resolvedHashDocs.size() >= 128 && !resolvedHashDocs.containsKey(key)) {
+            resolvedHashDocs.clear();
+            resolvedHashDocsAtMs.clear();
+        }
+        resolvedHashDocs.put(key, doc);
+        resolvedHashDocsAtMs.put(key, Long.valueOf(SystemClock.elapsedRealtime()));
+    }
+
     private static void saveWallCache(final Context ctx, final long viewerId, final long dialogId, final String rawJson) {
         if (rawJson == null || rawJson.isEmpty()) return;
-        memWallCache.put(viewerId + "_" + dialogId, rawJson);
+        putMemWallCache(viewerId + "_" + dialogId, rawJson);
         if (ctx == null) return;
         netPool.execute(new Runnable() {
             @Override
@@ -15283,7 +15967,7 @@ public class Main {
                 int read = fis.read(buf);
                 if (read > 0) {
                     String s = new String(buf, 0, read, "UTF-8");
-                    memWallCache.put(memKey, s);
+                    putMemWallCache(memKey, s);
                     return s;
                 }
             }
@@ -15322,7 +16006,7 @@ public class Main {
         if (targetId <= 0) return;
         final String suffix = "_" + targetId;
         try {
-            for (String key : new ArrayList<>(memWallCache.keySet())) {
+            for (String key : new ArrayList<>(((Map<String, String>) memWallCache).keySet())) {
                 if (key != null && key.endsWith(suffix)) {
                     memWallCache.remove(key);
                 }
@@ -15596,6 +16280,9 @@ public class Main {
             if (fid == null || fah == null) return null;
             JSONObject o = new JSONObject();
             long docId = fid.getLong(doc);
+            if (pendingShareDocs.size() >= 64 && !pendingShareDocs.containsKey(Long.valueOf(docId))) {
+                pendingShareDocs.clear();
+            }
             pendingShareDocs.put(Long.valueOf(docId), doc);
             o.put("type", type);
             o.put("id", docId);
@@ -15873,8 +16560,7 @@ public class Main {
                                     try {
                                         Field fah = findField(response.getClass(), "access_hash");
                                         if (fah != null && fah.getLong(response) != 0L) {
-                                            resolvedHashDocs.put(cacheKey, response);
-                                            resolvedHashDocsAtMs.put(cacheKey, Long.valueOf(SystemClock.elapsedRealtime()));
+                                            putResolvedHashDoc(cacheKey, response);
                                             ok = true;
                                         }
                                     } catch (Throwable ignored) {
@@ -16007,6 +16693,8 @@ public class Main {
         if (media == null) return;
         final String shaHex = sha256Base64ToHex(media.optString("sha256_b64", ""));
         if (shaHex.isEmpty()) return;
+        Long missAt = missingGifCacheMs.get(shaHex);
+        if (missAt != null && (SystemClock.elapsedRealtime() - missAt.longValue()) < 600000L) return;
         if (!resolvingHashDocs.add("srv:" + cacheKey)) return;
         netPool.execute(new Runnable() {
             @Override
@@ -16031,6 +16719,10 @@ public class Main {
                         conn.setConnectTimeout(10000);
                         conn.setReadTimeout(20000);
                         int code = conn.getResponseCode();
+                        if (code == 404) {
+                            missingGifCacheMs.put(shaHex, Long.valueOf(SystemClock.elapsedRealtime()));
+                            return;
+                        }
                         if (code != 200) return;
                         File tmp = new File(target.getAbsolutePath() + ".ewtmp");
                         try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
@@ -16047,8 +16739,7 @@ public class Main {
                     }
                     Field flp = findField(doc.getClass(), "localPath");
                     if (flp != null) flp.set(doc, target.getAbsolutePath());
-                    resolvedHashDocs.put(cacheKey, doc);
-                    resolvedHashDocsAtMs.put(cacheKey, Long.valueOf(SystemClock.elapsedRealtime()));
+                    putResolvedHashDoc(cacheKey, doc);
                     notifyHashDocumentsResolved(account);
                 } catch (Throwable ignored) {
                 } finally {

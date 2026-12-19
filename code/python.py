@@ -8,6 +8,11 @@ import ui.settings as _ui_settings
 from base_plugin import BasePlugin
 from java import jclass
 from org.telegram.messenger import ApplicationLoader, LocaleController
+try:
+    from android_utils import run_on_ui_thread
+except Exception:
+    def run_on_ui_thread(fn):
+        fn()
 
 
 def _ui_optional(name):
@@ -25,7 +30,7 @@ __id__ = "ExteraWall"
 __name__ = "ExteraWall"
 __description__ = "[EN]: Message wall in your profile, just like good old Telegram. Open the Wall tab in any profile; authorize in plugin settings to post and react.\n\n[RU]: Стена сообщений в профиле, как в старом добром Telegram. Откройте вкладку «Стена» в любом профиле; для отправки записей и реакций авторизуйтесь в настройках плагина."
 __author__ = "@ExteraWall"
-__version__ = "1.1.0"
+__version__ = "1.2.2"
 __min_version__ = "12.10.6"
 __icon__ = "MaxExteraPluginsStickers/37"
 
@@ -283,11 +288,21 @@ class ExteraWall(BasePlugin):
         self._local_setting_ts = {}
 
     def on_plugin_load(self):
-        try:
-            self._dex.load()
-            self.log("ExteraWall loaded")
-        except Exception as e:
-            self.log(f"ExteraWall DEX load error: {e}")
+        self._unloaded = False
+
+        def _bg_load():
+            if getattr(self, "_unloaded", False):
+                return
+            try:
+                self._dex.load()
+                if getattr(self, "_unloaded", False):
+                    self._dex.unload()
+                    return
+                self.log("ExteraWall loaded")
+            except Exception as e:
+                self.log(f"ExteraWall DEX load error: {e}")
+
+        threading.Thread(target=_bg_load, daemon=True, name="ExteraWall-init").start()
 
     def _start_settings_sync(self):
         if not self._dex.is_rules_accepted() or not self._dex.has_current_auth_token():
@@ -301,30 +316,42 @@ class ExteraWall(BasePlugin):
                 if not data.get("ok"):
                     return
                 now_m = time.monotonic()
+                updates = []
                 wp = str(data.get("write_policy") or "all")
                 if wp == "contacts":
                     wp = "whitelist"
                 wp_map = {"all": 0, "whitelist": 1, "nobody": 2}
                 if wp in wp_map and (now_m - self._local_setting_ts.get("write_policy", 0.0)) > 5.0:
-                    self.set_setting("write_policy", wp_map[wp])
+                    updates.append(("write_policy", wp_map[wp]))
                 cd_mode = str(data.get("cooldown_mode") or "off")
                 cd_map = {"off": 0, "wall": 1, "per_user": 2}
                 if cd_mode in cd_map and (now_m - self._local_setting_ts.get("cooldown_mode", 0.0)) > 5.0:
-                    self.set_setting("cooldown_mode", cd_map[cd_mode])
+                    updates.append(("cooldown_mode", cd_map[cd_mode]))
                 if "whitelist_cooldown" in data and (now_m - self._local_setting_ts.get("whitelist_cooldown", 0.0)) > 5.0:
-                    self.set_setting("whitelist_cooldown", bool(data["whitelist_cooldown"]))
+                    updates.append(("whitelist_cooldown", bool(data["whitelist_cooldown"])))
                 if "allow_anonymous" in data and (now_m - self._local_setting_ts.get("allow_anonymous", 0.0)) > 5.0:
-                    self.set_setting("allow_anonymous", bool(data["allow_anonymous"]))
+                    updates.append(("allow_anonymous", bool(data["allow_anonymous"])))
                 as_mode = str(data.get("antispam_mode") or "off")
                 as_map = {"off": 0, "delete_all": 1, "keep_first": 2}
                 if as_mode in as_map and (now_m - self._local_setting_ts.get("antispam_mode", 0.0)) > 5.0:
-                    self.set_setting("antispam_mode", as_map[as_mode])
+                    updates.append(("antispam_mode", as_map[as_mode]))
+                if updates:
+                    def _apply_updates():
+                        try:
+                            ts_now = time.monotonic()
+                            for k, v in updates:
+                                if (ts_now - self._local_setting_ts.get(k, 0.0)) > 5.0:
+                                    self.set_setting(k, v)
+                        except Exception as ue:
+                            self.log(f"ExteraWall settings apply error: {ue}")
+                    run_on_ui_thread(_apply_updates)
             except Exception as e:
                 self.log(f"ExteraWall settings sync error: {e}")
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def on_plugin_unload(self):
+        self._unloaded = True
         self._dex.unload()
 
     def _on_clear_wall_click(self, _view):
@@ -369,6 +396,7 @@ class ExteraWall(BasePlugin):
             idx = int(new_index) if new_index is not None else 0
             if idx < 0 or idx >= len(policies):
                 idx = 0
+            self._local_setting_ts["write_policy"] = time.monotonic()
             self._dex.set_write_policy(policies[idx])
         except Exception as e:
             self.log(f"ExteraWall set_write_policy error: {e}")
@@ -381,12 +409,14 @@ class ExteraWall(BasePlugin):
 
     def _on_whitelist_cooldown_change(self, enabled):
         try:
+            self._local_setting_ts["whitelist_cooldown"] = time.monotonic()
             self._dex.set_whitelist_cooldown(bool(enabled))
         except Exception as e:
             self.log(f"ExteraWall set_whitelist_cooldown error: {e}")
 
     def _on_allow_anonymous_change(self, enabled):
         try:
+            self._local_setting_ts["allow_anonymous"] = time.monotonic()
             self._dex.set_allow_anonymous(bool(enabled))
         except Exception as e:
             self.log(f"ExteraWall set_allow_anonymous error: {e}")
