@@ -30,7 +30,7 @@ __id__ = "ExteraWall"
 __name__ = "ExteraWall"
 __description__ = "[EN]: Message wall in your profile, just like good old Telegram. Open the Wall tab in any profile; authorize in plugin settings to post and react.\n\n[RU]: Стена сообщений в профиле, как в старом добром Telegram. Откройте вкладку «Стена» в любом профиле; для отправки записей и реакций авторизуйтесь в настройках плагина."
 __author__ = "@ExteraWall"
-__version__ = "1.2.2"
+__version__ = "1.3.0"
 __min_version__ = "12.10.6"
 __icon__ = "MaxExteraPluginsStickers/37"
 

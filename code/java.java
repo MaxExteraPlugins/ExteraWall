@@ -152,8 +152,8 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 public class Main {
-    public static final int VERSION_CODE = 23;
-    public static final String PLUGIN_VERSION = "1.2.2";
+    public static final int VERSION_CODE = 24;
+    public static final String PLUGIN_VERSION = "1.3.0";
     public static final int WALL_API_VERSION = 1;
     private static volatile boolean unloaded = false;
     private static volatile boolean hasWallMessages = false;
