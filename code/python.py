@@ -30,8 +30,8 @@ __id__ = "ExteraWall"
 __name__ = "ExteraWall"
 __description__ = "[EN]: Message wall in your profile, just like good old Telegram. Open the Wall tab in any profile; authorize in plugin settings to post and react.\n\n[RU]: Стена сообщений в профиле, как в старом добром Telegram. Откройте вкладку «Стена» в любом профиле; для отправки записей и реакций авторизуйтесь в настройках плагина."
 __author__ = "@ExteraWall"
-__version__ = "1.3.0"
-__min_version__ = "12.10.6"
+__version__ = "1.3.1"
+__min_version__ = "13.1.1"
 __icon__ = "MaxExteraPluginsStickers/37"
 
 
@@ -206,6 +206,12 @@ class _DexLoader:
         if "setAnalyticsEnabled" in self._methods:
             self._methods["setAnalyticsEnabled"].invoke(None, bool(enabled))
 
+    def set_auto_update_enabled(self, enabled: bool):
+        if not self.loaded:
+            self.load()
+        if "setAutoUpdateEnabled" in self._methods:
+            self._methods["setAutoUpdateEnabled"].invoke(None, bool(enabled))
+
     def reset_cooldown(self):
         if not self.loaded:
             self.load()
@@ -250,12 +256,6 @@ class _DexLoader:
             self.load()
         if "openNotificationsDialog" in self._methods:
             self._methods["openNotificationsDialog"].invoke(None)
-
-    def open_special_features_dialog(self):
-        if not self.loaded:
-            self.load()
-        if "openSpecialFeaturesDialog" in self._methods:
-            self._methods["openSpecialFeaturesDialog"].invoke(None)
 
     def create_filter_settings_view(self):
         if not self.loaded:
@@ -372,12 +372,6 @@ class ExteraWall(BasePlugin):
         except Exception as e:
             self.log(f"ExteraWall open_notifications error: {e}")
 
-    def _on_special_features_click(self, _view):
-        try:
-            self._dex.open_special_features_dialog()
-        except Exception as e:
-            self.log(f"ExteraWall open_special_features error: {e}")
-
     def _on_blocked_click(self, _view):
         try:
             self._dex.open_blocked()
@@ -462,6 +456,12 @@ class ExteraWall(BasePlugin):
             self._dex.set_analytics_enabled(bool(enabled))
         except Exception as e:
             self.log(f"ExteraWall set_analytics_enabled error: {e}")
+
+    def _on_auto_update_change(self, enabled):
+        try:
+            self._dex.set_auto_update_enabled(bool(enabled))
+        except Exception as e:
+            self.log(f"ExteraWall set_auto_update_enabled error: {e}")
 
     def _on_reset_cd_click(self, _view):
         try:
@@ -770,14 +770,6 @@ class ExteraWall(BasePlugin):
                     link_alias="notifications",
                     on_click=self._on_notifications_click,
                 ),
-                self._row(
-                    Text,
-                    text="Особые функции" if ru else "Special features",
-                    subtext="Анонимные записи, эмодзи, GIF и стикеры" if ru else "Anonymous posts, emoji, GIFs and stickers",
-                    icon="msg_fave",
-                    link_alias="special_features",
-                    on_click=self._on_special_features_click,
-                ),
                 self._row(Divider),
                 self._row(Header, text="Стена и приватность" if ru else "Wall & Privacy"),
                 self._row(
@@ -819,10 +811,20 @@ class ExteraWall(BasePlugin):
                     key="analytics_enabled",
                     text="Сбор аналитики (крашлоги)" if ru else "Crash analytics",
                     subtext="Отправлять отчёты об ошибках при запуске" if ru else "Send crash reports on startup to help fix bugs",
-                    default=True,
+                    default=False,
                     icon="msg_log",
                     link_alias="analytics",
                     on_change=self._on_analytics_change,
+                ),
+                self._row(
+                    Switch,
+                    key="auto_update_check",
+                    text="Проверять обновления" if ru else "Check for updates",
+                    subtext="Проверять наличие новых версий при запуске" if ru else "Check for new versions on startup",
+                    default=False,
+                    icon="msg_download",
+                    link_alias="auto_update_check",
+                    on_change=self._on_auto_update_change,
                 ),
                 self._row(
                     Text,

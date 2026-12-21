@@ -152,8 +152,8 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 public class Main {
-    public static final int VERSION_CODE = 24;
-    public static final String PLUGIN_VERSION = "1.3.0";
+    public static final int VERSION_CODE = 25;
+    public static final String PLUGIN_VERSION = "1.3.1";
     public static final int WALL_API_VERSION = 1;
     private static volatile boolean unloaded = false;
     private static volatile boolean hasWallMessages = false;
@@ -248,8 +248,6 @@ public class Main {
     private static final Set<Class<?>> hookedDelegateClasses = new HashSet<>();
     private static final ExecutorService netPool = Executors.newFixedThreadPool(6);
     private static final java.util.concurrent.ConcurrentHashMap<String, String> memWallCache = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final java.util.concurrent.ConcurrentHashMap<Long, Boolean> specialAccessCache = new java.util.concurrent.ConcurrentHashMap<>();
-    private static volatile boolean specialRefreshPending = false;
     private static volatile String lastSettingsJson = "";
     private static volatile long lastSettingsJsonUid = 0L;
     private static volatile long lastSettingsJsonMs = 0L;
@@ -841,7 +839,7 @@ public class Main {
     };
 
     private static synchronized void installCrashLoggerIfNeeded() {
-        if (crashHandlerInstalled) return;
+        if (crashHandlerInstalled || !isAnalyticsEnabled()) return;
         try {
             Thread.UncaughtExceptionHandler cur = Thread.getDefaultUncaughtExceptionHandler();
             if (cur != wallCrashHandler) {
@@ -2365,8 +2363,6 @@ public class Main {
         private boolean isAnonymous = false;
         private boolean wallAllowsAnonymous = true;
         private boolean viewerAnonBlocked = false;
-        private boolean viewerHasSpecial = false;
-        private boolean checkingSpecial = false;
         private static volatile android.graphics.Bitmap anonAvatarBitmap;
         private static volatile boolean anonAvatarLoading;
         private AvatarDrawable anonAvatarDrawable;
@@ -2435,7 +2431,6 @@ public class Main {
             this.account = account;
             this.parentFragment = parentFragment;
             this.sml = sml;
-            this.viewerHasSpecial = Boolean.TRUE.equals(specialAccessCache.get(Long.valueOf(getClientUserId(account))));
 
             setBackgroundColor(Color.TRANSPARENT);
             setTag("exterawall_root");
@@ -2685,12 +2680,7 @@ public class Main {
                     stickerBtn.setOnClickListener(new OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            requireSpecialAccess(new Runnable() {
-                                @Override
-                                public void run() {
-                                    showStickerGifPicker();
-                                }
-                            });
+                            showStickerGifPicker();
                         }
                     });
                 }
@@ -2744,12 +2734,7 @@ public class Main {
                 fbSticker.setOnClickListener(new OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        requireSpecialAccess(new Runnable() {
-                            @Override
-                            public void run() {
-                                showStickerGifPicker();
-                            }
-                        });
+                        showStickerGifPicker();
                     }
                 });
                 stickerBtn = fbSticker;
@@ -3564,17 +3549,6 @@ public class Main {
                     reapplyFreshDocs();
                     ensureFreshMediaCaches();
                 }
-            }
-            if (specialRefreshPending || !viewerHasSpecial) {
-                refreshSpecialStatusAsync(account, null);
-            }
-        }
-
-        @Override
-        protected void onWindowVisibilityChanged(int visibility) {
-            super.onWindowVisibilityChanged(visibility);
-            if (visibility == VISIBLE && loadedOnce && (specialRefreshPending || !viewerHasSpecial)) {
-                refreshSpecialStatusAsync(account, null);
             }
         }
 
@@ -5038,32 +5012,6 @@ public class Main {
             if (wallEnterView != null) {
                 wallEnterView.setWallTextLimit(maxPostLen);
             }
-            if (json.has("viewer_has_special")) {
-                long selfId = getClientUserId(account);
-                boolean val = json.optBoolean("viewer_has_special", false);
-                if (!fromCache) {
-                    viewerHasSpecial = val;
-                    if (selfId > 0) {
-                        specialAccessCache.put(Long.valueOf(selfId), Boolean.valueOf(val));
-                    }
-                    if (val) {
-                        specialRefreshPending = false;
-                    }
-                    for (WallLayout wl : openWalls) {
-                        if (wl != null && wl.account == account) {
-                            wl.viewerHasSpecial = val;
-                        }
-                    }
-                    for (WallLayout wl : snapshotLayouts()) {
-                        if (wl != null && wl.account == account) {
-                            wl.viewerHasSpecial = val;
-                        }
-                    }
-                } else {
-                    Boolean cachedKnown = selfId > 0 ? specialAccessCache.get(Long.valueOf(selfId)) : null;
-                    viewerHasSpecial = cachedKnown != null ? cachedKnown.booleanValue() : val;
-                }
-            }
             if (json.has("reactions_enabled")) {
                 reactionsEnabled = json.optBoolean("reactions_enabled", true);
             }
@@ -5549,13 +5497,6 @@ public class Main {
             if (hi >= 0) {
                 err = errRaw.substring(0, hi);
                 try { ra = Long.parseLong(errRaw.substring(hi + 1)); } catch (Throwable ignored) {}
-            }
-            if ("special_required".equals(err)) {
-                viewerHasSpecial = false;
-                long selfId = getClientUserId(account);
-                if (selfId > 0) specialAccessCache.put(Long.valueOf(selfId), Boolean.FALSE);
-                showSpecialRequiredDialog(parentFragment);
-                return;
             }
             String msg;
             if ("blocked".equals(err)) {
@@ -6373,10 +6314,6 @@ public class Main {
                                         viewerAnonBlocked = true;
                                         enforceAnonymousModeState();
                                         showBulletin(parentFragment, isRu() ? "🚫 Владелец стены запретил вам писать анонимно" : "🚫 You are blocked from acting anonymously on this wall");
-                                    } else if ("special_required".equals(err)) {
-                                        viewerHasSpecial = false;
-                                        if (selfId > 0) specialAccessCache.put(Long.valueOf(selfId), Boolean.FALSE);
-                                        showSpecialRequiredDialog(parentFragment);
                                     } else {
                                         showBulletin(parentFragment, (isRu() ? "Реакция не принята: " : "Reaction rejected: ") + (err.isEmpty() ? "unknown" : err));
                                     }
@@ -8408,12 +8345,7 @@ public class Main {
                                     : "🚫 You are blocked from posting anonymously on this wall");
                             return;
                         }
-                        requireSpecialAccess(new Runnable() {
-                            @Override
-                            public void run() {
-                                animateSenderSwitch(true);
-                            }
-                        });
+                        animateSenderSwitch(true);
                     }
                 });
                 opts.show();
@@ -8422,36 +8354,8 @@ public class Main {
                     enforceAnonymousModeState();
                     return;
                 }
-                requireSpecialAccess(new Runnable() {
-                    @Override
-                    public void run() {
-                        animateSenderSwitch(!isAnonymous);
-                    }
-                });
+                animateSenderSwitch(!isAnonymous);
             }
-        }
-
-        private void requireSpecialAccess(final Runnable onAllowed) {
-            long selfId = getClientUserId(account);
-            if (viewerHasSpecial || (selfId > 0 && Boolean.TRUE.equals(specialAccessCache.get(Long.valueOf(selfId))))) {
-                viewerHasSpecial = true;
-                onAllowed.run();
-                return;
-            }
-            if (checkingSpecial) return;
-            if (!requireAuth(parentFragment, account)) return;
-            checkingSpecial = true;
-            refreshSpecialStatusAsync(account, new Runnable() {
-                @Override
-                public void run() {
-                    checkingSpecial = false;
-                    if (viewerHasSpecial) {
-                        onAllowed.run();
-                    } else {
-                        showSpecialRequiredDialog(parentFragment);
-                    }
-                }
-            });
         }
 
         private void addScrimMenuItem(
@@ -12858,6 +12762,7 @@ public class Main {
             showRulesDialog(frag != null ? frag : LaunchActivity.getSafeLastFragment(), true, new Runnable() {
                 @Override
                 public void run() {
+                    flushPendingCrashReportIfNeeded();
                     checkPluginUpdate();
                     ensureAuthorized(frag, force, uid, required);
                 }
@@ -12893,11 +12798,11 @@ public class Main {
                 : (isRu() ? "Авторизация в ExteraWall" : "ExteraWall authorization"));
         b.setMessage(required
                 ? (isRu()
-                    ? "Чтобы писать посты и ставить реакции, авторизуйтесь в ExteraWall.\n\nАвторизация открывает доступ к написанию постов в целом и подтверждает, что плагином пользуетесь именно вы. Без неё стена работает только для чтения."
-                    : "To post and react, authorize in ExteraWall.\n\nAuthorization opens access to writing posts in general and confirms that you are the one using the plugin. Without it the wall is read-only.")
+                    ? "Чтобы писать посты и ставить реакции, авторизуйтесь в ExteraWall.\n\nАвторизация открывает доступ к написанию постов в целом и подтверждает, что плагином пользуетесь именно вы. Без неё стена работает только для чтения.\n\nПосле нажатия «Разрешить» от вашего имени запустится бот @ExteraWallBot — это нужно для подтверждения аккаунта."
+                    : "To post and react, authorize in ExteraWall.\n\nAuthorization opens access to writing posts in general and confirms that you are the one using the plugin. Without it the wall is read-only.\n\nAfter tapping \"Allow\", @ExteraWallBot will be started from your account to verify your Telegram ID.")
                 : (isRu()
-                    ? "Разрешить авторизацию в ExteraWall?\n\nОна открывает доступ к написанию постов в целом и подтверждает, что плагином пользуетесь именно вы. Без неё стена работает только для чтения."
-                    : "Allow authorization in ExteraWall?\n\nIt opens access to writing posts in general and confirms that you are the one using the plugin. Without it the wall is read-only."));
+                    ? "Разрешить авторизацию в ExteraWall?\n\nОна открывает доступ к написанию постов в целом и подтверждает, что плагином пользуетесь именно вы. Без неё стена работает только для чтения.\n\nПосле нажатия «Разрешить» от вашего имени запустится бот @ExteraWallBot — это нужно для подтверждения аккаунта."
+                    : "Allow authorization in ExteraWall?\n\nIt opens access to writing posts in general and confirms that you are the one using the plugin. Without it the wall is read-only.\n\nAfter tapping \"Allow\", @ExteraWallBot will be started from your account to verify your Telegram ID."));
         final boolean[] started = {false};
         final BaseFragment authFrag = uiFrag;
         b.setPositiveButton(isRu() ? "Разрешить" : "Allow", new AlertDialog.OnButtonClickListener() {
@@ -13098,10 +13003,53 @@ public class Main {
                 }
             });
             AlertDialog dlg = b.create();
-            if (frag != null) frag.showDialog(dlg);
-            else dlg.show();
+            final android.content.DialogInterface.OnDismissListener afterSuccess = new android.content.DialogInterface.OnDismissListener() {
+                @Override
+                public void onDismiss(android.content.DialogInterface dialog) {
+                    AndroidUtilities.runOnUIThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!unloaded) showChannelRecommendDialog();
+                        }
+                    }, 250L);
+                }
+            };
+            if (!showAlertDialogSafe(frag, dlg, afterSuccess)) {
+                AndroidUtilities.runOnUIThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!unloaded) showChannelRecommendDialog();
+                    }
+                }, 250L);
+            }
         } catch (Throwable t) {
             Log.e(TAG, "showAuthSuccess error", t);
+        }
+    }
+
+    private static void showChannelRecommendDialog() {
+        try {
+            final BaseFragment frag = LaunchActivity.getSafeLastFragment();
+            Context ctx = frag != null && frag.getParentActivity() != null
+                    ? frag.getParentActivity()
+                    : (LaunchActivity.instance != null ? LaunchActivity.instance : ApplicationLoader.applicationContext);
+            if (ctx == null) return;
+            final boolean ru = isRu();
+            AlertDialog.Builder b = new AlertDialog.Builder(ctx);
+            b.setTitle(ru ? "Официальный канал" : "Official channel");
+            b.setMessage(ru
+                    ? "Рекомендуем подписаться на наш официальный канал @ExteraWall — там выходят новости, обновления и важные объявления."
+                    : "We recommend subscribing to our official channel @ExteraWall for news, updates, and important announcements.");
+            b.setPositiveButton(ru ? "Перейти" : "Open", new AlertDialog.OnButtonClickListener() {
+                @Override
+                public void onClick(AlertDialog dialog, int which) {
+                    openChannel();
+                }
+            });
+            b.setNegativeButton(ru ? "Пропустить" : "Skip", null);
+            showAlertDialogSafe(frag, b.create(), null);
+        } catch (Throwable t) {
+            Log.e(TAG, "showChannelRecommendDialog error", t);
         }
     }
 
@@ -13254,58 +13202,6 @@ public class Main {
             } catch (Throwable ignored) {
             }
         }
-    }
-
-    private static void refreshSpecialStatusAsync(final int account, final Runnable onDone) {
-        final long selfId = getClientUserId(account);
-        if (selfId <= 0 || getAuthToken(selfId).isEmpty()) {
-            if (onDone != null) {
-                AndroidUtilities.runOnUIThread(onDone);
-            }
-            return;
-        }
-        netPool.execute(new Runnable() {
-            @Override
-            public void run() {
-                boolean updated = false;
-                boolean hasSpecialVal = false;
-                try {
-                    String raw = httpRequest("GET", SERVER_URL + "/api/wall/settings", null, selfId);
-                    JSONObject res = new JSONObject(raw);
-                    if (res.optBoolean("ok", false)) {
-                        hasSpecialVal = res.optBoolean("has_special", false);
-                        updated = true;
-                        specialAccessCache.put(Long.valueOf(selfId), Boolean.valueOf(hasSpecialVal));
-                        if (hasSpecialVal) {
-                            specialRefreshPending = false;
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-                final boolean finalUpdated = updated;
-                final boolean finalHasSpecial = hasSpecialVal;
-                AndroidUtilities.runOnUIThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (finalUpdated) {
-                            for (WallLayout wl : openWalls) {
-                                if (wl != null && wl.account == account) {
-                                    wl.viewerHasSpecial = finalHasSpecial;
-                                }
-                            }
-                            for (WallLayout wl : snapshotLayouts()) {
-                                if (wl != null && wl.account == account) {
-                                    wl.viewerHasSpecial = finalHasSpecial;
-                                }
-                            }
-                        }
-                        if (onDone != null) {
-                            onDone.run();
-                        }
-                    }
-                });
-            }
-        });
     }
 
     public static void setPostCooldown(final int seconds) {
@@ -13595,11 +13491,11 @@ public class Main {
     public static boolean isAnalyticsEnabled() {
         try {
             Context ctx = ApplicationLoader.applicationContext;
-            if (ctx == null) return true;
+            if (ctx == null) return false;
             return ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
-                    .getBoolean("exterawall_analytics_enabled", true);
+                    .getBoolean("exterawall_analytics_enabled", false);
         } catch (Throwable ignored) {
-            return true;
+            return false;
         }
     }
 
@@ -13611,6 +13507,39 @@ public class Main {
                     .edit()
                     .putBoolean("exterawall_analytics_enabled", enabled)
                     .apply();
+            if (enabled) {
+                if (isRulesAccepted() && !unloaded) {
+                    installCrashLoggerIfNeeded();
+                }
+            } else {
+                uninstallCrashLogger();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static boolean isAutoUpdateEnabled() {
+        try {
+            Context ctx = ApplicationLoader.applicationContext;
+            if (ctx == null) return false;
+            return ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                    .getBoolean("exterawall_auto_update", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static void setAutoUpdateEnabled(boolean enabled) {
+        try {
+            Context ctx = ApplicationLoader.applicationContext;
+            if (ctx == null) return;
+            ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("exterawall_auto_update", enabled)
+                    .apply();
+            if (enabled && isRulesAccepted() && !unloaded && !updateChecked) {
+                checkPluginUpdate();
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -14059,7 +13988,7 @@ public class Main {
     }
 
     private static void checkPluginUpdate() {
-        flushPendingCrashReportIfNeeded();
+        if (!isAutoUpdateEnabled()) return;
         if (updateChecked) return;
         updateChecked = true;
         netPool.execute(new Runnable() {
@@ -14067,7 +13996,7 @@ public class Main {
             public void run() {
                 try {
                     Thread.sleep(2500);
-                    String raw = httpRequest("GET", SERVER_URL + "/api/version", null, getClientUserId());
+                    String raw = httpRequest("GET", SERVER_URL + "/api/version", null, 0);
                     JSONObject res = new JSONObject(raw);
                     if (!res.optBoolean("ok", false)) return;
                     final String latest = res.optString("latest_version", "").trim();
@@ -14279,117 +14208,6 @@ public class Main {
         });
     }
 
-    private static String buildSpecialFeaturesMessage(boolean ru, boolean active) {
-        if (active) {
-            return ru
-                    ? "✅ Особые функции активны! Подписка на канал @ExteraWall подтверждена.\n\n"
-                    + "Вам доступны:\n"
-                    + "• Анонимные записи на стене\n"
-                    + "• Отправка кастомных эмодзи, GIF и стикеров\n\n"
-                    + "Управление статусом доступно в Telegram-боте @ExteraWallBot."
-                    : "✅ Special features are active! Your subscription to @ExteraWall is confirmed.\n\n"
-                    + "Available features:\n"
-                    + "• Anonymous wall posts\n"
-                    + "• Sending custom emoji, GIFs, and stickers\n\n"
-                    + "You can manage your status in the @ExteraWallBot Telegram bot.";
-        }
-        return ru
-                ? "Особые функции активируются БЕСПЛАТНО в Telegram-боте @ExteraWallBot — достаточно просто подписаться на канал @ExteraWall.\n\n"
-                + "Они открывают:\n"
-                + "• Анонимные записи на стене\n"
-                + "• Отправку кастомных эмодзи, GIF и стикеров\n\n"
-                + "Подписка не обязательна — все основные функции ExteraWall полностью бесплатны."
-                : "Special features are activated FOR FREE in the @ExteraWallBot Telegram bot — simply subscribe to the @ExteraWall channel.\n\n"
-                + "They unlock:\n"
-                + "• Anonymous wall posts\n"
-                + "• Custom emoji, GIFs, and stickers\n\n"
-                + "Subscribing is optional — all core ExteraWall features are free.";
-    }
-
-    private static boolean hasCachedSpecialAccess(int account, long selfId) {
-        if (selfId > 0 && Boolean.TRUE.equals(specialAccessCache.get(Long.valueOf(selfId)))) {
-            return true;
-        }
-        for (WallLayout wl : openWalls) {
-            if (wl != null && wl.account == account && wl.viewerHasSpecial) {
-                return true;
-            }
-        }
-        for (WallLayout wl : snapshotLayouts()) {
-            if (wl != null && wl.account == account && wl.viewerHasSpecial) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public static void openSpecialFeaturesDialog() {
-        AndroidUtilities.runOnUIThread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    final BaseFragment frag = LaunchActivity.getSafeLastFragment();
-                    Context ctx = frag != null && frag.getParentActivity() != null
-                            ? frag.getParentActivity()
-                            : (LaunchActivity.instance != null ? LaunchActivity.instance : ApplicationLoader.applicationContext);
-                    if (ctx == null) return;
-                    final int account = UserConfig.selectedAccount;
-                    final long selfId = getClientUserId(account);
-                    final boolean ru = isRu();
-                    final boolean active = hasCachedSpecialAccess(account, selfId);
-                    AlertDialog.Builder b = new AlertDialog.Builder(ctx);
-                    b.setTitle(ru ? "Особые функции" : "Special features");
-                    b.setMessage(buildSpecialFeaturesMessage(ru, active));
-                    b.setPositiveButton(ru ? "Перейти в бота" : "Open bot", new AlertDialog.OnButtonClickListener() {
-                        @Override
-                        public void onClick(AlertDialog dialog, int which) {
-                            specialRefreshPending = true;
-                            try {
-                                Context act = frag != null && frag.getParentActivity() != null
-                                        ? frag.getParentActivity()
-                                        : ApplicationLoader.applicationContext;
-                                if (act != null) {
-                                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("tg:resolve?domain=ExteraWallBot&start=special"));
-                                    intent.setPackage(act.getPackageName());
-                                    if (!(act instanceof android.app.Activity)) {
-                                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                                    }
-                                    act.startActivity(intent);
-                                } else {
-                                    openBot();
-                                }
-                            } catch (Throwable ignored) {
-                                openBot();
-                            }
-                        }
-                    });
-                    b.setNegativeButton(ru ? "Закрыть" : "Close", null);
-                    final AlertDialog dlg = b.create();
-                    if (frag != null) frag.showDialog(dlg);
-                    else dlg.show();
-                    if (selfId > 0 && isRulesAccepted() && !getAuthToken(selfId).isEmpty()) {
-                        refreshSpecialStatusAsync(account, new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    if (!dlg.isShowing()) return;
-                                    boolean nowActive = hasCachedSpecialAccess(account, selfId);
-                                    if (nowActive != active) {
-                                        Method mSetMsg = AlertDialog.class.getMethod("setMessage", CharSequence.class);
-                                        mSetMsg.invoke(dlg, buildSpecialFeaturesMessage(ru, nowActive));
-                                    }
-                                } catch (Throwable ignored) {
-                                }
-                            }
-                        });
-                    }
-                } catch (Throwable t) {
-                    Log.e(TAG, "openSpecialFeaturesDialog error", t);
-                }
-            }
-        });
-    }
-
     public static boolean isRulesAccepted() {
         try {
             Context ctx = ApplicationLoader.applicationContext;
@@ -14436,6 +14254,7 @@ public class Main {
 
     private static void scheduleStartupRulesCheck(final int attempt) {
         if (isRulesAccepted()) {
+            flushPendingCrashReportIfNeeded();
             checkPluginUpdate();
             return;
         }
@@ -14444,6 +14263,7 @@ public class Main {
             public void run() {
                 try {
                     if (isRulesAccepted()) {
+                        flushPendingCrashReportIfNeeded();
                         checkPluginUpdate();
                         return;
                     }
@@ -14456,6 +14276,7 @@ public class Main {
                         showRulesDialog(frag, true, new Runnable() {
                             @Override
                             public void run() {
+                                flushPendingCrashReportIfNeeded();
                                 checkPluginUpdate();
                             }
                         });
@@ -14897,25 +14718,6 @@ public class Main {
                         }
                         if (res.has("allow_anonymous")) {
                             cachedAllowAnonymous = Boolean.valueOf(res.optBoolean("allow_anonymous", true));
-                        }
-                        if (res.has("has_special")) {
-                            final boolean hs = res.optBoolean("has_special", false);
-                            specialAccessCache.put(Long.valueOf(selfId), Boolean.valueOf(hs));
-                            AndroidUtilities.runOnUIThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    for (WallLayout wl : openWalls) {
-                                        if (wl != null && wl.account == account) {
-                                            wl.viewerHasSpecial = hs;
-                                        }
-                                    }
-                                    for (WallLayout wl : snapshotLayouts()) {
-                                        if (wl != null && wl.account == account) {
-                                            wl.viewerHasSpecial = hs;
-                                        }
-                                    }
-                                }
-                            });
                         }
                     }
                 } catch (Throwable ignored) {
@@ -15847,49 +15649,6 @@ public class Main {
         }
     }
 
-    private static void showSpecialRequiredDialog(final BaseFragment frag) {
-        try {
-            Context ctx = frag != null && frag.getParentActivity() != null
-                    ? frag.getParentActivity()
-                    : ApplicationLoader.applicationContext;
-            if (ctx == null) return;
-            AlertDialog.Builder b = new AlertDialog.Builder(ctx);
-            b.setTitle(isRu() ? "Это особая функция" : "This is a special feature");
-            b.setMessage(isRu()
-                    ? "Она активируется БЕСПЛАТНО в Telegram-боте\n\nПерейдите в бота, чтобы получить доступ."
-                    : "It is activated FOR FREE in the Telegram bot\n\nOpen the bot to get access.");
-            b.setPositiveButton(isRu() ? "Перейти в бота" : "Open bot", new AlertDialog.OnButtonClickListener() {
-                @Override
-                public void onClick(AlertDialog dialog, int which) {
-                    specialRefreshPending = true;
-                    try {
-                        Context act = frag != null && frag.getParentActivity() != null
-                                ? frag.getParentActivity()
-                                : ApplicationLoader.applicationContext;
-                        if (act != null) {
-                            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("tg:resolve?domain=ExteraWallBot&start=special"));
-                            intent.setPackage(act.getPackageName());
-                            if (!(act instanceof android.app.Activity)) {
-                                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            }
-                            act.startActivity(intent);
-                        } else {
-                            openBot();
-                        }
-                    } catch (Throwable t) {
-                        openBot();
-                    }
-                }
-            });
-            b.setNegativeButton(isRu() ? "Отмена" : "Cancel", null);
-            AlertDialog dlg = b.create();
-            if (frag != null) frag.showDialog(dlg);
-            else dlg.show();
-        } catch (Throwable t) {
-            Log.e(TAG, "showSpecialRequiredDialog error", t);
-        }
-    }
-
     private static void removePostFromWallCache(final Context ctx, final long viewerId, final long dialogId, final long postId) {
         final String memKey = viewerId + "_" + dialogId;
         String cached = memWallCache.get(memKey);
@@ -16054,7 +15813,6 @@ public class Main {
         while (leadTrim < raw.length() && Character.isWhitespace(raw.charAt(leadTrim))) leadTrim++;
         raw = raw.trim();
 
-        boolean allowCustomEmoji = Boolean.TRUE.equals(specialAccessCache.get(Long.valueOf(getClientUserId())));
         // Extract native Spannable spans (formatting + AnimatedEmojiSpan/CustomEmojiMarker)
         if (cs instanceof Spannable) {
             Spannable sp = (Spannable) cs;
@@ -16069,7 +15827,6 @@ public class Main {
                     if (en <= st) continue;
                     try {
                         if (span instanceof CustomEmojiMarker) {
-                            if (!allowCustomEmoji) continue;
                             long docId = ((CustomEmojiMarker) span).documentId;
                             if (docId != 0L) {
                                 JSONObject eo = new JSONObject();
@@ -16080,7 +15837,6 @@ public class Main {
                                 res.entities.put(eo);
                             }
                         } else if (span.getClass().getName().contains("AnimatedEmojiSpan")) {
-                            if (!allowCustomEmoji) continue;
                             Field fDocId = findField(span.getClass(), "documentId");
                             long docId = fDocId != null ? fDocId.getLong(span) : 0L;
                             if (docId != 0L) {
