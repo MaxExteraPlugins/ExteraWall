@@ -152,8 +152,8 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 public class Main {
-    public static final int VERSION_CODE = 25;
-    public static final String PLUGIN_VERSION = "1.3.1";
+    public static final int VERSION_CODE = 37;
+    public static final String PLUGIN_VERSION = "1.3.13";
     public static final int WALL_API_VERSION = 1;
     private static volatile boolean unloaded = false;
     private static volatile boolean hasWallMessages = false;
@@ -182,7 +182,7 @@ public class Main {
     private static volatile boolean crashUploadStarted = false;
     private static final long ANON_AUTHOR_ID = 888000888L;
     private static final String TAG = "ExteraWall";
-    private static final String DEFAULT_SERVER_URL = "https://exterawall.duckdns.org";
+    private static final String DEFAULT_SERVER_URL = "https://exterawall.fun";
     private static final String SERVER_CONFIG_URL = "https://raw.githubusercontent.com/MaxExteraPlugins/ExteraWall/main/server.json";
     private static volatile String SERVER_URL = DEFAULT_SERVER_URL;
     private static volatile long lastServerConfigFetchMs = 0L;
@@ -263,6 +263,16 @@ public class Main {
     private static volatile Boolean cachedAllowAnonymous = null;
     private static final java.util.concurrent.CopyOnWriteArrayList<WallLayout> openWalls = new java.util.concurrent.CopyOnWriteArrayList<>();
     // Documents selected in the picker, kept so the sha256 can be computed before uploading.
+    private static final int REQ_PICK_WALL_PHOTO = 41993;
+    private static volatile WeakReference<WallLayout> pendingPhotoPickWall = null;
+    private static final android.util.LruCache<String, Bitmap> photoBitmapCache =
+            new android.util.LruCache<String, Bitmap>(24);
+    private static final Set<String> loadingPhotoHashes = Collections.newSetFromMap(
+            new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final Set<String> deletedPhotoHashes = Collections.newSetFromMap(
+            new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final int PHOTO_MAX_DIMENSION = 1280;
+    private static final long PHOTO_MAX_UPLOAD_BYTES = 2L * 1024L * 1024L;
     private static final java.util.concurrent.ConcurrentHashMap<Long, Object> pendingShareDocs = new java.util.concurrent.ConcurrentHashMap<>();
 
     private static Field fDialogId;
@@ -587,6 +597,27 @@ public class Main {
                                 param.setResult(null);
                                 return;
                             }
+                        }
+                    }
+                }));
+            } catch (Throwable ignored) {
+            }
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(LaunchActivity.class, "onActivityResult", new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args == null || param.args.length < 3) return;
+                        if (!(param.args[0] instanceof Integer) || !(param.args[1] instanceof Integer)) return;
+                        int reqCode = ((Integer) param.args[0]).intValue();
+                        if (reqCode != REQ_PICK_WALL_PHOTO) return;
+                        int resCode = ((Integer) param.args[1]).intValue();
+                        Intent data = param.args[2] instanceof Intent ? (Intent) param.args[2] : null;
+                        param.setResult(null);
+                        WeakReference<WallLayout> ref = pendingPhotoPickWall;
+                        pendingPhotoPickWall = null;
+                        WallLayout wl = ref != null ? ref.get() : null;
+                        if (wl != null && resCode == android.app.Activity.RESULT_OK && data != null && data.getData() != null) {
+                            wl.showPhotoPreviewDialog(data.getData());
                         }
                     }
                 }));
@@ -2236,6 +2267,8 @@ public class Main {
         String replyPreview;
         String replyQuote;
         JSONObject media;
+        String groupedId;
+        List<WallItem> albumItems;
         final List<ReactionItem> reactions = new ArrayList<>();
         boolean isDateHeader;
         String dateTitle;
@@ -2685,8 +2718,38 @@ public class Main {
                     });
                 }
                 sendBtn = wallEnterView.getSendButton();
+                ImageView wallAttachBtn = new ImageView(ctx);
+                wallAttachBtn.setTag("exterawall_attach_btn");
+                wallAttachBtn.setScaleType(ImageView.ScaleType.CENTER);
+                int clipRes = resolveDrawable("msg_input_attach2");
+                if (clipRes != 0) wallAttachBtn.setImageResource(clipRes);
+                wallAttachBtn.setColorFilter(new PorterDuffColorFilter(
+                        themeColor(Theme.key_chat_messagePanelIcons, 0xFF8E99A4), PorterDuff.Mode.SRC_IN));
+                try {
+                    wallAttachBtn.setBackground(Theme.createSelectorDrawable(
+                            themeColor(Theme.key_listSelector, 0x22FFFFFF), 1));
+                } catch (Throwable ignored) {}
+                wallAttachBtn.setOnClickListener(new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openPhotoPicker();
+                    }
+                });
+                FrameLayout.LayoutParams aLp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.RIGHT | Gravity.BOTTOM);
+                aLp.rightMargin = dp(52);
+                aLp.bottomMargin = dp(2);
+                wallEnterView.addView(wallAttachBtn, aLp);
+                wallAttachBtn.bringToFront();
+                if (inputEdit != null) {
+                    inputEdit.setPadding(
+                            inputEdit.getPaddingLeft(),
+                            inputEdit.getPaddingTop(),
+                            Math.max(inputEdit.getPaddingRight(), dp(44)),
+                            inputEdit.getPaddingBottom()
+                    );
+                }
                 FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.RIGHT | Gravity.BOTTOM);
-                slp.rightMargin = dp(48);
+                slp.rightMargin = dp(96);
                 slp.bottomMargin = dp(2);
                 wallEnterView.addView(scheduleBtn, slp);
                 if (wallEnterView.sendButtonContainer != null) {
@@ -4415,6 +4478,8 @@ public class Main {
                 if ("gif".equals(mediaType) || "sticker".equals(mediaType)) {
                     mediaNeedsRefresh = true;
                     item.freshDoc = findFreshDocument(account, item.media);
+                } else if ("photo".equals(mediaType)) {
+                    item.groupedId = item.media.optString("grouped_id", "").trim();
                 }
             }
             parseReactionItems(o.optJSONArray("reactions"), item.reactions);
@@ -5544,10 +5609,15 @@ public class Main {
         }
 
         private void sendMediaPost(final JSONObject mediaObj) {
-            sendMediaPost(mediaObj, 0);
+            sendMediaPost(mediaObj, 0, "");
         }
 
         private void sendMediaPost(final JSONObject mediaObj, final int scheduleDate) {
+            sendMediaPost(mediaObj, scheduleDate, "");
+        }
+
+        private void sendMediaPost(final JSONObject mediaObj, final int scheduleDate, final String captionText) {
+            final String safeCaption = captionText != null ? captionText.trim() : "";
             final long selfId = getClientUserId(account);
             if (selfId <= 0) return;
             if (!requireAuth(parentFragment, account)) return;
@@ -5743,7 +5813,7 @@ public class Main {
             pending.authorId = selfId;
             pending.authorName = finalName;
             pending.authorUsername = finalUsername;
-            pending.text = "";
+            pending.text = safeCaption;
             pending.media = mediaObj;
             pending.createdAt = System.currentTimeMillis() / 1000L;
             pending.isAnonymous = sendAnon;
@@ -5792,7 +5862,7 @@ public class Main {
                         body.put("author_id", selfId);
                         body.put("author_name", finalName);
                         body.put("author_username", finalUsername);
-                        body.put("text", "");
+                        body.put("text", safeCaption);
                         body.put("media", mediaObj);
                         body.put("is_anonymous", sendAnon);
                         if (repId > 0) body.put("reply_to_id", repId);
@@ -7100,8 +7170,12 @@ public class Main {
             if (listView != null && chatListItemAnimator != null && listView.getItemAnimator() != chatListItemAnimator) {
                 listView.setItemAnimator(chatListItemAnimator);
             }
-            int oldCount = adapter.getItemCount();
-            boolean useThanos = listView != null && chatListItemAnimator != null
+            WallItem targetDisp = displayItems.get(dispPos);
+            boolean targetHasMedia = targetDisp != null && (targetDisp.media != null || (targetDisp.albumItems != null && !targetDisp.albumItems.isEmpty()));
+            int oldDispCount = displayItems.size();
+            // Skip ThanosEffect on media posts (photo/GIF/sticker/album) to prevent GL snapshot
+            // stalls and RecyclerView scroll freezes right after deleting media.
+            boolean useThanos = !targetHasMedia && listView != null && chatListItemAnimator != null
                     && ThanosEffect.supports() && LiteMode.isEnabled(LiteMode.FLAG_CHAT_THANOS);
             if (useThanos) {
                 RecyclerView.ViewHolder vh = listView.findViewHolderForAdapterPosition(dispPos);
@@ -7111,18 +7185,20 @@ public class Main {
             }
             if (items.isEmpty()) {
                 displayItems.clear();
-                if (oldCount > 0) {
-                    adapter.notifyItemRangeRemoved(0, oldCount);
+                if (oldDispCount > 0) {
+                    adapter.notifyItemRangeRemoved(0, oldDispCount);
                 } else {
                     adapter.notifyDataSetChanged();
                 }
                 return;
             }
-            displayItems.remove(dispPos);
-            adapter.notifyItemRemoved(dispPos);
-            if (removeOrphanHeader && headerPos >= 0 && headerPos < displayItems.size()) {
+            if (removeOrphanHeader && headerPos == dispPos - 1 && headerPos >= 0 && dispPos < displayItems.size()) {
+                displayItems.remove(dispPos);
                 displayItems.remove(headerPos);
-                adapter.notifyItemRemoved(headerPos);
+                adapter.notifyItemRangeRemoved(headerPos, 2);
+            } else {
+                displayItems.remove(dispPos);
+                adapter.notifyItemRemoved(dispPos);
             }
         }
 
@@ -7144,6 +7220,38 @@ public class Main {
                     break;
                 }
             }
+            WallItem dispAlbum = null;
+            for (int i = 0; i < displayItems.size(); i++) {
+                WallItem di = displayItems.get(i);
+                if (di != null && di.albumItems != null && di.albumItems.size() > 1) {
+                    for (int k = 0; k < di.albumItems.size(); k++) {
+                        if (di.albumItems.get(k).id == postId) {
+                            dispAlbum = di;
+                            break;
+                        }
+                    }
+                    if (dispAlbum != null) break;
+                }
+            }
+            final List<Long> albumDeleteIds = new ArrayList<>();
+            final List<WallItem> removedAlbumItems = new ArrayList<>();
+            if (dispAlbum != null && dispAlbum.albumItems != null && dispAlbum.albumItems.size() > 1) {
+                for (int k = 0; k < dispAlbum.albumItems.size(); k++) {
+                    WallItem ai = dispAlbum.albumItems.get(k);
+                    if (ai != null && ai.id > 0L) {
+                        albumDeleteIds.add(Long.valueOf(ai.id));
+                        locallyDeletedIds.add(Long.valueOf(ai.id));
+                        removePostFromWallCache(getContext(), selfId, dialogId, ai.id);
+                    }
+                }
+                for (int i = items.size() - 1; i >= 0; i--) {
+                    WallItem wi = items.get(i);
+                    if (wi != null && albumDeleteIds.contains(Long.valueOf(wi.id))) {
+                        removedAlbumItems.add(wi);
+                        items.remove(i);
+                    }
+                }
+            }
             final WallItem removedItem = found;
             final int removedIdx = foundIdx;
             final boolean wasPinned = (pinnedPost != null && pinnedPost.id == postId);
@@ -7152,7 +7260,15 @@ public class Main {
                 pinnedPost = null;
                 updatePinnedBanner();
             }
-            if (removedItem != null) {
+            if (!removedAlbumItems.isEmpty()) {
+                rebuildDisplayItems();
+                adapter.notifyDataSetChanged();
+                emptyView.setVisibility(items.isEmpty() ? VISIBLE : GONE);
+                updateDatePill();
+                if (parentFragment instanceof ProfileActivity) {
+                    updateProfileCounter((ProfileActivity) parentFragment, sml);
+                }
+            } else if (removedItem != null) {
                 items.remove(removedIdx);
                 performAnimatedRemoval(postId);
                 emptyView.setVisibility(items.isEmpty() ? VISIBLE : GONE);
@@ -7168,11 +7284,23 @@ public class Main {
                     String err = null;
                     boolean ok = false;
                     try {
-                        String raw = httpRequest("DELETE", SERVER_URL + "/api/wall/post/" + postId, null, selfId);
-                        JSONObject res = new JSONObject(raw);
-                        ok = res.optBoolean("ok", false);
-                        if (!ok) {
-                            err = res.optString("error", "error");
+                        if (albumDeleteIds.size() > 1) {
+                            JSONObject body = new JSONObject();
+                            JSONArray arr = new JSONArray();
+                            for (Long idVal : albumDeleteIds) arr.put(idVal.longValue());
+                            body.put("post_ids", arr);
+                            body.put("owner_id", dialogId);
+                            String raw = httpRequest("POST", SERVER_URL + "/api/wall/posts/batch_delete", body.toString(), selfId);
+                            JSONObject res = new JSONObject(raw);
+                            ok = res.optBoolean("ok", false);
+                            if (!ok) err = res.optString("error", "error");
+                        } else {
+                            String raw = httpRequest("DELETE", SERVER_URL + "/api/wall/post/" + postId, null, selfId);
+                            JSONObject res = new JSONObject(raw);
+                            ok = res.optBoolean("ok", false);
+                            if (!ok) {
+                                err = res.optString("error", "error");
+                            }
                         }
                     } catch (Throwable t) {
                         err = t.getMessage() != null ? t.getMessage() : "error";
@@ -7183,6 +7311,16 @@ public class Main {
                         @Override
                         public void run() {
                             if (!finalOk) {
+                                if (!removedAlbumItems.isEmpty()) {
+                                    for (Long idVal : albumDeleteIds) locallyDeletedIds.remove(idVal);
+                                    for (WallItem wi : removedAlbumItems) {
+                                        if (!items.contains(wi)) items.add(0, wi);
+                                    }
+                                    rebuildDisplayItems();
+                                    adapter.notifyDataSetChanged();
+                                    showBulletin(parentFragment, finalErr != null ? finalErr : (isRu() ? "Не удалось удалить альбом" : "Failed to delete album"));
+                                    return;
+                                }
                                 locallyDeletedIds.remove(Long.valueOf(postId));
                                 if (removedItem != null && !items.contains(removedItem)) {
                                     items.add(Math.min(Math.max(0, removedIdx), items.size()), removedItem);
@@ -7465,20 +7603,83 @@ public class Main {
                 source = filtered;
             }
             long prevDay = -1L;
-            for (int i = 0; i < source.size(); i++) {
-                WallItem post = source.get(i);
-                long day = getDayKey(post.createdAt);
+            int idx = 0;
+            while (idx < source.size()) {
+                WallItem post = source.get(idx);
+                if (post == null) {
+                    idx++;
+                    continue;
+                }
+                WallItem emitItem = post;
+                String gid = post.groupedId;
+                if (gid != null && !gid.isEmpty() && post.media != null && "photo".equals(post.media.optString("type", ""))) {
+                    List<WallItem> grp = new ArrayList<>();
+                    int j = idx;
+                    while (j < source.size()) {
+                        WallItem cand = source.get(j);
+                        if (cand != null && gid.equals(cand.groupedId)
+                                && cand.media != null && "photo".equals(cand.media.optString("type", ""))) {
+                            grp.add(cand);
+                            j++;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (grp.size() >= 2) {
+                        java.util.Collections.sort(grp, new java.util.Comparator<WallItem>() {
+                            @Override
+                            public int compare(WallItem a, WallItem b) {
+                                int ia = a.media != null ? a.media.optInt("group_index", 0) : 0;
+                                int ib = b.media != null ? b.media.optInt("group_index", 0) : 0;
+                                if (ia != ib) return Integer.compare(ia, ib);
+                                return Long.compare(a.id, b.id);
+                            }
+                        });
+                        WallItem primary = grp.get(0);
+                        WallItem album = new WallItem();
+                        album.id = primary.id;
+                        album.stableId = primary.stableId;
+                        album.authorId = primary.authorId;
+                        album.authorName = primary.authorName;
+                        album.authorUsername = primary.authorUsername;
+                        album.text = primary.text;
+                        album.entities = primary.entities;
+                        album.createdAt = primary.createdAt;
+                        album.editedAt = primary.editedAt;
+                        album.isAnonymous = primary.isAnonymous;
+                        album.anonNumber = primary.anonNumber;
+                        album.canDelete = primary.canDelete;
+                        album.canEdit = primary.canEdit;
+                        album.isSending = primary.isSending;
+                        album.replyToId = primary.replyToId;
+                        album.replyAuthor = primary.replyAuthor;
+                        album.replyPreview = primary.replyPreview;
+                        album.replyQuote = primary.replyQuote;
+                        album.media = primary.media;
+                        album.groupedId = gid;
+                        album.albumItems = grp;
+                        album.reactions.addAll(primary.reactions);
+                        album.msgObj = primary.msgObj;
+                        emitItem = album;
+                        idx = j;
+                    } else {
+                        idx++;
+                    }
+                } else {
+                    idx++;
+                }
+                long day = getDayKey(emitItem.createdAt);
                 if (day != prevDay) {
                     WallItem hdr = new WallItem();
                     hdr.isDateHeader = true;
                     hdr.stableId = -100000L - day;
-                    hdr.createdAt = post.createdAt;
-                    String title = LocaleController.formatDateChat(post.createdAt);
+                    hdr.createdAt = emitItem.createdAt;
+                    String title = LocaleController.formatDateChat(emitItem.createdAt);
                     hdr.dateTitle = title != null ? title : "";
                     displayItems.add(hdr);
                     prevDay = day;
                 }
-                displayItems.add(post);
+                displayItems.add(emitItem);
             }
         }
 
@@ -9670,6 +9871,24 @@ public class Main {
             if (cell == null || parentFragment == null) return;
             MessageObject mo = cell.getMessageObject();
             if (mo == null) return;
+            try {
+                int mid = mo.getId();
+                for (int i = -1; i < items.size(); i++) {
+                    WallItem wi = i < 0 ? pinnedPost : items.get(i);
+                    if (wi != null && wi.id == mid && wi.media != null && "photo".equals(wi.media.optString("type", ""))) {
+                        String sha = wi.media.optString("sha256", "").trim().toLowerCase(Locale.US);
+                        File f = getWallPhotoCacheFile(sha, deletedPhotoHashes.contains(sha));
+                        if (f != null && f.exists() && f.length() > 16L) {
+                            Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath());
+                            if (bm != null) {
+                                showPhotoViewerDialog(bm);
+                                return;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             Context ctx = parentFragment.getParentActivity() != null ? parentFragment.getParentActivity() : getContext();
             if (ctx == null) return;
             Theme.ResourcesProvider rp = parentFragment.getResourceProvider();
@@ -9880,8 +10099,10 @@ public class Main {
                 if (position == displayItems.size()) {
                     return 2;
                 }
-                if (position >= 0 && position < displayItems.size() && displayItems.get(position).isDateHeader) {
-                    return 1;
+                if (position >= 0 && position < displayItems.size()) {
+                    WallItem wi = displayItems.get(position);
+                    if (wi.isDateHeader) return 1;
+                    if (wi.albumItems != null && wi.albumItems.size() >= 2) return 3;
                 }
                 return 0;
             }
@@ -9928,6 +10149,12 @@ public class Main {
                     tv.setBackground(createM3Shape(androidx.core.graphics.ColorUtils.setAlphaComponent(dPal.surfaceContainerHigh, 232), 999, 999, dPal.outlineVariant));
                     wrap.addView(tv, LayoutHelper.createFrame(-2, -2, Gravity.CENTER));
                     return new RecyclerListView.Holder(wrap);
+                }
+
+                if (viewType == 3) {
+                    WallAlbumRowView av = new WallAlbumRowView(pCtx);
+                    av.setLayoutParams(new RecyclerView.LayoutParams(-1, -2));
+                    return new RecyclerListView.Holder(av);
                 }
 
                 WallItemRowLayout box = new WallItemRowLayout(pCtx);
@@ -9994,6 +10221,15 @@ public class Main {
                         }
                         return;
                     }
+                    if (item.albumItems != null && item.albumItems.size() >= 2) {
+                        if (holder.itemView instanceof WallAlbumRowView) {
+                            ((WallAlbumRowView) holder.itemView).bind(item);
+                        }
+                        for (int k = 0; k < item.albumItems.size(); k++) {
+                            ensureWallPhotoDownloaded(item.albumItems.get(k));
+                        }
+                        return;
+                    }
                     WallItemRowLayout box = (WallItemRowLayout) holder.itemView;
                     box.animate().cancel();
                     box.setAlpha(1f);
@@ -10016,6 +10252,12 @@ public class Main {
                         }
                         item.msgObj.reactionsChanged = true;
                         cell.setMessageObject(item.msgObj, null, false, false, false);
+                    }
+                    if (item.media != null && "photo".equals(item.media.optString("type", ""))) {
+                        String pSha = item.media.optString("sha256", "").trim().toLowerCase(Locale.US);
+                        if (!pSha.isEmpty() && photoBitmapCache.get(pSha) == null) {
+                            ensureWallPhotoDownloaded(item);
+                        }
                     }
                     boolean selMode = isSelectionMode();
                     boolean isSel = selMode && item.id > 0 && selectedPostIds.contains(Long.valueOf(item.id));
@@ -10051,6 +10293,1391 @@ public class Main {
             public int getItemCount() {
                 if (displayItems.isEmpty()) return 0;
                 return wallSearchActive ? displayItems.size() : (displayItems.size() + 1);
+            }
+        }
+
+        private WeakReference<Object> activeAttachAlertRef = null;
+
+        private void openPhotoPicker() {
+            if (!requireAuth(parentFragment, account)) return;
+            Context act = parentFragment != null && parentFragment.getParentActivity() != null
+                    ? parentFragment.getParentActivity()
+                    : (LaunchActivity.instance != null ? LaunchActivity.instance : getContext());
+            if (act != null && parentFragment != null) {
+                try {
+                    Object existing = activeAttachAlertRef != null ? activeAttachAlertRef.get() : null;
+                    if (existing instanceof android.app.Dialog && ((android.app.Dialog) existing).isShowing()) {
+                        return;
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    long t0 = android.os.SystemClock.uptimeMillis();
+                    Log.d(TAG, "photoPicker: start dialogId=" + dialogId);
+                    Theme.ResourcesProvider rp = null;
+                    try {
+                        Method mGetRp = BaseFragment.class.getMethod("getResourceProvider");
+                        Object rpObj = mGetRp.invoke(parentFragment);
+                        if (rpObj instanceof Theme.ResourcesProvider) rp = (Theme.ResourcesProvider) rpObj;
+                    } catch (Throwable ignored) {}
+                    if (rp == null) rp = effectiveCellProvider();
+
+                    Class<?> cAlert = Class.forName("org.telegram.ui.Components.ChatAttachAlert");
+                    Class<?> cDel = Class.forName("org.telegram.ui.Components.ChatAttachAlert$ChatAttachViewDelegate");
+                    final Object alert = cAlert.getConstructor(
+                            Context.class, BaseFragment.class, boolean.class, boolean.class, boolean.class, Theme.ResourcesProvider.class
+                    ).newInstance(act, parentFragment, Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, rp);
+                    activeAttachAlertRef = new WeakReference<>(alert);
+                    Log.d(TAG, "photoPicker: constructed +" + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+
+                    try {
+                        cAlert.getMethod("setDialogId", long.class).invoke(alert, Long.valueOf(dialogId));
+                    } catch (Throwable ignored) {}
+
+                    final boolean[] handled = new boolean[]{false};
+                    Object delegate = Proxy.newProxyInstance(
+                            cDel.getClassLoader(),
+                            new Class<?>[]{cDel},
+                            new InvocationHandler() {
+                                @Override
+                                public Object invoke(Object proxy, Method method, Object[] args) {
+                                    String mName = method.getName();
+                                    if ("toString".equals(mName)) return "ExteraWallAttachDelegate";
+                                    if ("hashCode".equals(mName)) return Integer.valueOf(System.identityHashCode(proxy));
+                                    if ("equals".equals(mName)) return Boolean.valueOf(args != null && args.length == 1 && args[0] == proxy);
+                                    if ("needEnterComment".equals(mName)) {
+                                        return Boolean.TRUE;
+                                    }
+                                    if ("selectItemOnClicking".equals(mName)) {
+                                        return Boolean.FALSE;
+                                    }
+                                    if ("doOnIdle".equals(mName)) {
+                                        if (args != null && args.length > 0 && args[0] instanceof Runnable) {
+                                            try {
+                                                ((Runnable) args[0]).run();
+                                            } catch (Throwable t) {
+                                                Log.w(TAG, "photoPicker doOnIdle error: " + t.getMessage());
+                                            }
+                                        }
+                                        return null;
+                                    }
+                                    if ("didPressedButton".equals(mName)) {
+                                        int button = (args != null && args.length > 0 && args[0] instanceof Integer)
+                                                ? ((Integer) args[0]).intValue() : -1;
+                                        Log.d(TAG, "photoPicker: didPressedButton=" + button + " handled=" + handled[0]);
+                                        if (button != 8 && button != 7 && button != 4) {
+                                            return null;
+                                        }
+                                        if (handled[0]) return null;
+                                        try {
+                                            Object pl = alert.getClass().getMethod("getPhotoLayout").invoke(alert);
+                                            if (pl != null) {
+                                                @SuppressWarnings("unchecked")
+                                                java.util.HashMap<Object, Object> photos = (java.util.HashMap<Object, Object>) pl.getClass().getMethod("getSelectedPhotos").invoke(pl);
+                                                @SuppressWarnings("unchecked")
+                                                ArrayList<Object> order = (ArrayList<Object>) pl.getClass().getMethod("getSelectedPhotosOrder").invoke(pl);
+                                                ArrayList<Uri> pickedUris = new ArrayList<>();
+                                                String pickedCap = "";
+                                                if (photos != null && !photos.isEmpty()) {
+                                                    ArrayList<Object> orderedEntries = new ArrayList<>();
+                                                    if (order != null && !order.isEmpty()) {
+                                                        for (int oi = 0; oi < order.size(); oi++) {
+                                                            Object e = photos.get(order.get(oi));
+                                                            if (e != null) orderedEntries.add(e);
+                                                        }
+                                                    }
+                                                    if (orderedEntries.isEmpty()) {
+                                                        for (Object e : photos.values()) {
+                                                            if (e != null) orderedEntries.add(e);
+                                                        }
+                                                    }
+                                                    for (int ei = 0; ei < orderedEntries.size() && pickedUris.size() < 10; ei++) {
+                                                        Object entry = orderedEntries.get(ei);
+                                                        String path = "";
+                                                        try {
+                                                            Field fImg = findField(entry.getClass(), "imagePath");
+                                                            Object ip = fImg != null ? fImg.get(entry) : null;
+                                                            if (ip instanceof String && !((String) ip).isEmpty()) path = (String) ip;
+                                                        } catch (Throwable ignored) {}
+                                                        if (path.isEmpty()) {
+                                                            try {
+                                                                Field fPath = findField(entry.getClass(), "path");
+                                                                Object p = fPath != null ? fPath.get(entry) : null;
+                                                                if (p instanceof String && !((String) p).isEmpty()) path = (String) p;
+                                                            } catch (Throwable ignored) {}
+                                                        }
+                                                        if (pickedCap.isEmpty()) {
+                                                            try {
+                                                                Field fCap = findField(entry.getClass(), "caption");
+                                                                Object cObj = fCap != null ? fCap.get(entry) : null;
+                                                                if (cObj != null) pickedCap = cObj.toString().trim();
+                                                            } catch (Throwable ignored) {}
+                                                        }
+                                                        try {
+                                                            entry.getClass().getMethod("reset").invoke(entry);
+                                                        } catch (Throwable ignored) {}
+                                                        if (!path.isEmpty()) {
+                                                            pickedUris.add(path.startsWith("content://") || path.startsWith("file://")
+                                                                    ? Uri.parse(path)
+                                                                    : Uri.fromFile(new File(path)));
+                                                        }
+                                                    }
+                                                }
+                                                if (pickedCap.isEmpty()) {
+                                                    try {
+                                                        Object ct = alert.getClass().getMethod("getCommentView").invoke(alert);
+                                                        if (ct != null) {
+                                                            Object txt = ct.getClass().getMethod("getText").invoke(ct);
+                                                            if (txt != null) pickedCap = txt.toString().trim();
+                                                        }
+                                                    } catch (Throwable ignored) {}
+                                                }
+                                                if (!pickedUris.isEmpty()) {
+                                                    handled[0] = true;
+                                                    final ArrayList<Uri> finalUris = pickedUris;
+                                                    final String finalCap = pickedCap;
+                                                    final int btn = button;
+                                                    AndroidUtilities.runOnUIThread(new Runnable() {
+                                                        @Override
+                                                        public void run() {
+                                                            activeAttachAlertRef = null;
+                                                            if (btn != 8) {
+                                                                try {
+                                                                    alert.getClass().getMethod("dismiss", boolean.class).invoke(alert, Boolean.TRUE);
+                                                                } catch (Throwable ignored) {
+                                                                    try { alert.getClass().getMethod("dismiss").invoke(alert); } catch (Throwable ignored2) {}
+                                                                }
+                                                            }
+                                                            if (finalUris.size() == 1) {
+                                                                compressAndUploadPhoto(finalUris.get(0), finalCap);
+                                                            } else {
+                                                                compressAndUploadAlbum(finalUris, finalCap);
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        } catch (Throwable t) {
+                                            Log.w(TAG, "ChatAttachAlert send error: " + t.getMessage(), t);
+                                        }
+                                        return null;
+                                    }
+                                    Class<?> rt = method.getReturnType();
+                                    if (rt == boolean.class) return Boolean.FALSE;
+                                    if (rt == int.class) return Integer.valueOf(0);
+                                    if (rt == long.class) return Long.valueOf(0L);
+                                    return null;
+                                }
+                            }
+                    );
+
+                    // Canonical ChatActivity order:
+                    // setDialogId -> setDelegate -> loadGalleryPhotos -> setMaxSelectedPhotos -> enableDefaultMode -> flags -> init -> hide tabs -> showDialog
+                    cAlert.getMethod("setDelegate", cDel).invoke(alert, delegate);
+                    try {
+                        Object pl = cAlert.getMethod("getPhotoLayout").invoke(alert);
+                        if (pl != null) {
+                            pl.getClass().getMethod("loadGalleryPhotos").invoke(pl);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "photoPicker loadGalleryPhotos error: " + t.getMessage());
+                    }
+                    try {
+                        cAlert.getMethod("setMaxSelectedPhotos", int.class, boolean.class)
+                                .invoke(alert, Integer.valueOf(10), Boolean.TRUE);
+                    } catch (Throwable ignored) {}
+                    try {
+                        cAlert.getMethod("enableDefaultMode").invoke(alert);
+                    } catch (Throwable ignored) {}
+                    try {
+                        cAlert.getMethod("setAllowEnterCaption", boolean.class).invoke(alert, Boolean.TRUE);
+                    } catch (Throwable ignored) {
+                        try {
+                            Field fAllowCap = findField(cAlert, "allowEnterCaption");
+                            if (fAllowCap != null) fAllowCap.setBoolean(alert, true);
+                        } catch (Throwable ignored2) {}
+                    }
+                    try {
+                        Field fVid = findField(cAlert, "videosEnabled");
+                        if (fVid != null) fVid.setBoolean(alert, false);
+                        Field fDoc = findField(cAlert, "documentsEnabled");
+                        if (fDoc != null) fDoc.setBoolean(alert, false);
+                        Field fPho = findField(cAlert, "photosEnabled");
+                        if (fPho != null) fPho.setBoolean(alert, true);
+                    } catch (Throwable ignored) {}
+                    cAlert.getMethod("init").invoke(alert);
+                    Log.d(TAG, "photoPicker: init done +" + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+
+                    // Hide bottom tab bar (Gallery | File | Location | Article | Poll) after init()
+                    // because init() resets typeButtonsAvailable = (avatarPicker == 0 && !storyMediaPicker)
+                    try {
+                        Field fTypeAvail = findField(cAlert, "typeButtonsAvailable");
+                        if (fTypeAvail != null) fTypeAvail.setBoolean(alert, false);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Field fTypeHidden = findField(cAlert, "typeButtonsHidden");
+                        if (fTypeHidden != null) fTypeHidden.setBoolean(alert, true);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Field fWrap = findField(cAlert, "buttonsRecyclerViewWrapper");
+                        Object wrap = fWrap != null ? fWrap.get(alert) : null;
+                        if (wrap instanceof View) {
+                            View wv = (View) wrap;
+                            wv.setAlpha(0f);
+                            wv.setVisibility(View.GONE);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        Field fCv = findField(cAlert, "containerView");
+                        Object cv = fCv != null ? fCv.get(alert) : null;
+                        if (cv instanceof View) ((View) cv).requestLayout();
+                    } catch (Throwable ignored) {}
+
+                    if (alert instanceof android.app.Dialog) {
+                        ((android.app.Dialog) alert).setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                            @Override
+                            public void onDismiss(android.content.DialogInterface dialog) {
+                                activeAttachAlertRef = null;
+                                Log.d(TAG, "photoPicker: dismissed");
+                            }
+                        });
+                    }
+
+                    boolean shown = false;
+                    try {
+                        parentFragment.showDialog((android.app.Dialog) alert);
+                        shown = true;
+                    } catch (Throwable t) {
+                        Log.w(TAG, "photoPicker showDialog fallback: " + t.getMessage());
+                    }
+                    if (!shown) {
+                        cAlert.getMethod("show").invoke(alert);
+                    }
+                    Log.d(TAG, "photoPicker: shown +" + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
+                    return;
+                } catch (Throwable t) {
+                    activeAttachAlertRef = null;
+                    Log.e(TAG, "ChatAttachAlert error", t);
+                    showBulletin(parentFragment, "AttachAlert: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+                }
+            }
+            openSystemPhotoPickerFallback();
+        }
+
+        private void openSystemPhotoPickerFallback() {
+            android.app.Activity act = parentFragment != null ? parentFragment.getParentActivity() : LaunchActivity.instance;
+            if (act == null) return;
+            try {
+                pendingPhotoPickWall = new WeakReference<>(WallLayout.this);
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.setType("image/*");
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                act.startActivityForResult(
+                        Intent.createChooser(intent, isRu() ? "Выберите фото" : "Choose photo"),
+                        REQ_PICK_WALL_PHOTO
+                );
+            } catch (Throwable t) {
+                pendingPhotoPickWall = null;
+                showBulletin(parentFragment, isRu() ? "Не удалось открыть галерею" : "Could not open gallery");
+            }
+        }
+
+        private void showPhotoPreviewDialog(final Uri uri) {
+            if (uri == null || !requireAuth(parentFragment, account)) return;
+            netPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    Bitmap previewBm = null;
+                    try {
+                        Context ctx = ApplicationLoader.applicationContext;
+                        if (ctx == null) return;
+                        android.content.ContentResolver cr = ctx.getContentResolver();
+                        BitmapFactory.Options bounds = new BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        try (InputStream is = cr.openInputStream(uri)) {
+                            if (is == null) return;
+                            BitmapFactory.decodeStream(is, null, bounds);
+                        }
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                            throw new IllegalStateException("bad_image");
+                        }
+                        int sample = 1;
+                        while ((bounds.outWidth / sample) > PHOTO_MAX_DIMENSION
+                                || (bounds.outHeight / sample) > PHOTO_MAX_DIMENSION) {
+                            sample *= 2;
+                        }
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = sample;
+                        try (InputStream is = cr.openInputStream(uri)) {
+                            if (is == null) return;
+                            previewBm = BitmapFactory.decodeStream(is, null, opts);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    final Bitmap finalPreview = previewBm;
+                    if (finalPreview == null) {
+                        AndroidUtilities.runOnUIThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                showBulletin(parentFragment, isRu() ? "Не удалось открыть фото" : "Failed to open photo");
+                            }
+                        });
+                        return;
+                    }
+                    AndroidUtilities.runOnUIThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                Context act = parentFragment != null && parentFragment.getParentActivity() != null
+                                        ? parentFragment.getParentActivity()
+                                        : LaunchActivity.instance;
+                                if (act == null) {
+                                    finalPreview.recycle();
+                                    return;
+                                }
+                                final boolean ru = isRu();
+                                LinearLayout col = new LinearLayout(act);
+                                col.setOrientation(LinearLayout.VERTICAL);
+                                col.setPadding(dp(18), dp(12), dp(18), dp(4));
+
+                                ImageView iv = new ImageView(act);
+                                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                                iv.setAdjustViewBounds(true);
+                                iv.setMaxHeight(dp(280));
+                                iv.setImageBitmap(finalPreview);
+                                iv.setClipToOutline(true);
+                                iv.setOutlineProvider(new ViewOutlineProvider() {
+                                    @Override
+                                    public void getOutline(View view, Outline outline) {
+                                        outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
+                                    }
+                                });
+                                col.addView(iv, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 12));
+
+                                final EditText capEdit = new EditText(act);
+                                capEdit.setHint(ru ? "Добавить подпись..." : "Add a caption...");
+                                capEdit.setTextColor(themeColor(Theme.key_dialogTextBlack, Color.WHITE));
+                                capEdit.setHintTextColor(themeColor(Theme.key_dialogTextGray2, 0xFF8E99A4));
+                                capEdit.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                                capEdit.setMaxLines(4);
+                                capEdit.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(maxPostLen)});
+                                String existing = inputEdit != null && inputEdit.getText() != null ? inputEdit.getText().toString().trim() : "";
+                                if (!existing.isEmpty()) {
+                                    capEdit.setText(existing);
+                                    capEdit.setSelection(existing.length());
+                                }
+                                col.addView(capEdit, LayoutHelper.createLinear(-1, -2));
+
+                                AlertDialog.Builder b = new AlertDialog.Builder(act);
+                                b.setTitle(ru ? "Отправка фото" : "Send photo");
+                                b.setView(col);
+                                b.setNegativeButton(ru ? "Отмена" : "Cancel", null);
+                                b.setPositiveButton(ru ? "Отправить" : "Send", new AlertDialog.OnButtonClickListener() {
+                                    @Override
+                                    public void onClick(AlertDialog dialog, int which) {
+                                        String cap = capEdit.getText() != null ? capEdit.getText().toString().trim() : "";
+                                        if (inputEdit != null && !TextUtils.isEmpty(inputEdit.getText())) {
+                                            inputEdit.setText("");
+                                        }
+                                        compressAndUploadPhoto(uri, cap);
+                                    }
+                                });
+                                AlertDialog dlg = b.create();
+                                dlg.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                                    @Override
+                                    public void onDismiss(android.content.DialogInterface dialog) {
+                                        try {
+                                            if (!finalPreview.isRecycled()) finalPreview.recycle();
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                                showAlertDialogSafe(parentFragment, dlg, null);
+                            } catch (Throwable t) {
+                                try {
+                                    if (!finalPreview.isRecycled()) finalPreview.recycle();
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        private void compressAndUploadPhoto(final Uri uri, final String caption) {
+            if (uri == null || !requireAuth(parentFragment, account)) return;
+            final long selfId = getClientUserId(account);
+            final String token = getAuthToken(selfId);
+            if (selfId <= 0 || token.isEmpty()) return;
+            showBulletin(parentFragment, isRu() ? "Сжатие и загрузка фото..." : "Compressing and uploading photo...");
+            netPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    HttpURLConnection conn = null;
+                    Bitmap bmp = null;
+                    try {
+                        Context ctx = ApplicationLoader.applicationContext;
+                        if (ctx == null) return;
+                        android.content.ContentResolver cr = ctx.getContentResolver();
+                        BitmapFactory.Options bounds = new BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        try (InputStream is = cr.openInputStream(uri)) {
+                            if (is == null) return;
+                            BitmapFactory.decodeStream(is, null, bounds);
+                        }
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                            throw new IllegalStateException("bad_image");
+                        }
+                        int sample = 1;
+                        while ((bounds.outWidth / sample) > PHOTO_MAX_DIMENSION * 2
+                                || (bounds.outHeight / sample) > PHOTO_MAX_DIMENSION * 2) {
+                            sample *= 2;
+                        }
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = sample;
+                        try (InputStream is = cr.openInputStream(uri)) {
+                            if (is == null) return;
+                            bmp = BitmapFactory.decodeStream(is, null, opts);
+                        }
+                        if (bmp == null) throw new IllegalStateException("decode_failed");
+
+                        int w = bmp.getWidth();
+                        int h = bmp.getHeight();
+                        int maxSide = Math.max(w, h);
+                        if (maxSide > PHOTO_MAX_DIMENSION) {
+                            float scale = (float) PHOTO_MAX_DIMENSION / (float) maxSide;
+                            int nw = Math.max(1, Math.round(w * scale));
+                            int nh = Math.max(1, Math.round(h * scale));
+                            Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                            if (scaled != bmp) {
+                                bmp.recycle();
+                                bmp = scaled;
+                            }
+                            w = nw;
+                            h = nh;
+                        }
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos);
+                        if (baos.size() > 1500 * 1024) {
+                            baos.reset();
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 65, baos);
+                        }
+                        final byte[] jpg = baos.toByteArray();
+                        final int finalW = w;
+                        final int finalH = h;
+                        bmp.recycle();
+                        bmp = null;
+                        if (jpg.length <= 16 || jpg.length > PHOTO_MAX_UPLOAD_BYTES) {
+                            throw new IllegalStateException("invalid_size");
+                        }
+
+                        conn = (HttpURLConnection) new URL(SERVER_URL + "/api/wall/photo").openConnection();
+                        conn.setRequestMethod("POST");
+                        conn.setConnectTimeout(12000);
+                        conn.setReadTimeout(25000);
+                        conn.setDoOutput(true);
+                        conn.setFixedLengthStreamingMode(jpg.length);
+                        conn.setRequestProperty("X-User-Id", String.valueOf(selfId));
+                        conn.setRequestProperty("X-Auth-Token", token);
+                        conn.setRequestProperty("Content-Type", "image/jpeg");
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(jpg);
+                        }
+                        int code = conn.getResponseCode();
+                        InputStream ris = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                        StringBuilder sb = new StringBuilder();
+                        if (ris != null) {
+                            try (BufferedReader br = new BufferedReader(new InputStreamReader(ris, "UTF-8"))) {
+                                String line;
+                                while ((line = br.readLine()) != null) sb.append(line);
+                            }
+                        }
+                        final JSONObject res = new JSONObject(sb.toString());
+                        if (!res.optBoolean("ok", false)) {
+                            final String err = res.optString("error", "HTTP " + code);
+                            AndroidUtilities.runOnUIThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    handlePostError(err);
+                                }
+                            });
+                            return;
+                        }
+                        final String sha = res.optString("sha256", "");
+                        if (sha.isEmpty()) return;
+                        try {
+                            File dir = new File(ctx.getCacheDir(), "exterawall_photo_cache");
+                            if (!dir.exists()) dir.mkdirs();
+                            try (FileOutputStream fos = new FileOutputStream(new File(dir, sha))) {
+                                fos.write(jpg);
+                            }
+                            Bitmap cachedBm = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+                            if (cachedBm != null) photoBitmapCache.put(sha, cachedBm);
+                        } catch (Throwable ignored) {
+                        }
+                        final JSONObject mediaObj = new JSONObject();
+                        mediaObj.put("type", "photo");
+                        mediaObj.put("sha256", sha);
+                        mediaObj.put("w", res.optInt("width", finalW));
+                        mediaObj.put("h", res.optInt("height", finalH));
+                        mediaObj.put("size", jpg.length);
+                        mediaObj.put("mime_type", "image/jpeg");
+                        AndroidUtilities.runOnUIThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                sendMediaPost(mediaObj, 0, caption);
+                            }
+                        });
+                    } catch (Throwable t) {
+                        final String msg = isRu() ? "Не удалось загрузить фото" : "Failed to upload photo";
+                        AndroidUtilities.runOnUIThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                showBulletin(parentFragment, msg);
+                            }
+                        });
+                    } finally {
+                        if (bmp != null && !bmp.isRecycled()) {
+                            try { bmp.recycle(); } catch (Throwable ignored) {}
+                        }
+                        if (conn != null) conn.disconnect();
+                    }
+                }
+            });
+        }
+
+        private void ensureWallPhotoDownloaded(final WallItem item) {
+            if (item == null || item.media == null) return;
+            final String sha = item.media.optString("sha256", "").trim().toLowerCase(Locale.US);
+            if (sha.length() != 64) return;
+            boolean alreadyDel = deletedPhotoHashes.contains(sha);
+            File existing = getWallPhotoCacheFile(sha, alreadyDel);
+            if (existing != null && existing.exists() && existing.length() > 16L) {
+                return;
+            }
+            if (!loadingPhotoHashes.add(sha)) return;
+            final long targetItemId = item.id;
+            netPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    HttpURLConnection conn = null;
+                    try {
+                        Context ctx = ApplicationLoader.applicationContext;
+                        if (ctx == null) return;
+                        conn = (HttpURLConnection) new URL(SERVER_URL + "/api/wall/photo/" + sha).openConnection();
+                        conn.setRequestMethod("GET");
+                        conn.setConnectTimeout(10000);
+                        conn.setReadTimeout(20000);
+                        int code = conn.getResponseCode();
+                        if (code == 200) {
+                            boolean isDeleted = "1".equals(conn.getHeaderField("X-Photo-Deleted"));
+                            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                            int totalRead = 0;
+                            final int maxPhotoRead = 4 * 1024 * 1024;
+                            boolean tooLarge = false;
+                            try (InputStream is = conn.getInputStream()) {
+                                byte[] buf = new byte[16384];
+                                int r;
+                                while ((r = is.read(buf)) > 0) {
+                                    totalRead += r;
+                                    if (totalRead > maxPhotoRead) {
+                                        tooLarge = true;
+                                        break;
+                                    }
+                                    baos.write(buf, 0, r);
+                                }
+                            }
+                            if (tooLarge) return;
+                            byte[] bytes = baos.toByteArray();
+                            if (bytes.length > 16) {
+                                if (isDeleted) deletedPhotoHashes.add(sha);
+                                File dst = getWallPhotoCacheFile(sha, isDeleted);
+                                if (dst != null) {
+                                    File parent = dst.getParentFile();
+                                    if (parent != null && !parent.exists()) parent.mkdirs();
+                                    File tmp = new File(dst.getAbsolutePath() + ".tmp");
+                                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                                        fos.write(bytes);
+                                    }
+                                    tmp.renameTo(dst);
+                                }
+                                AndroidUtilities.runOnUIThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        for (int i = -1; i < items.size(); i++) {
+                                            WallItem wi = i < 0 ? pinnedPost : items.get(i);
+                                            if (wi != null && wi.media != null
+                                                    && "photo".equals(wi.media.optString("type", ""))
+                                                    && sha.equals(wi.media.optString("sha256", "").trim().toLowerCase(Locale.US))) {
+                                                wi.msgObj = buildMessageObject(wi, dialogId, account);
+                                                notifyWallItemChanged(wi.id, null);
+                                            }
+                                        }
+                                        for (int i = 0; i < displayItems.size(); i++) {
+                                            WallItem di = displayItems.get(i);
+                                            if (di != null && di.albumItems != null && di.albumItems.size() >= 2) {
+                                                for (int k = 0; k < di.albumItems.size(); k++) {
+                                                    WallItem ai = di.albumItems.get(k);
+                                                    if (ai != null && ai.media != null
+                                                            && sha.equals(ai.media.optString("sha256", "").trim().toLowerCase(Locale.US))) {
+                                                        adapter.notifyItemChanged(i);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                        loadingPhotoHashes.remove(sha);
+                    }
+                }
+            });
+        }
+
+        private void compressAndUploadAlbum(final List<Uri> uris, final String caption) {
+            if (uris == null || uris.isEmpty() || !requireAuth(parentFragment, account)) return;
+            final long selfId = getClientUserId(account);
+            final String token = getAuthToken(selfId);
+            if (selfId <= 0 || token.isEmpty()) return;
+            if (isAnonymous && (!wallAllowsAnonymous || viewerAnonBlocked)) {
+                boolean disabled = !wallAllowsAnonymous;
+                enforceAnonymousModeState();
+                showBulletin(parentFragment, disabled
+                        ? (isRu() ? "🔒 На этой стене отключены анонимные посты" : "🔒 Anonymous posts are disabled on this wall")
+                        : (isRu() ? "🚫 Владелец стены запретил вам писать анонимно" : "🚫 You are blocked from posting anonymously on this wall"));
+                return;
+            }
+            String authorName = "User";
+            String authorUsername = "";
+            try {
+                TLObject me = UserConfig.getInstance(account).getCurrentUser();
+                if (me != null) {
+                    Field fFn = findField(me.getClass(), "first_name");
+                    Field fLn = findField(me.getClass(), "last_name");
+                    String fn = fFn != null && fFn.get(me) != null ? fFn.get(me).toString() : "";
+                    String ln = fLn != null && fLn.get(me) != null ? fLn.get(me).toString() : "";
+                    String full = (fn + " " + ln).trim();
+                    if (!full.isEmpty()) authorName = full;
+                    Field fUn = findField(me.getClass(), "username");
+                    if (fUn != null && fUn.get(me) != null) authorUsername = fUn.get(me).toString();
+                }
+            } catch (Throwable ignored) {}
+            final String finalName = authorName;
+            final String finalUsername = authorUsername;
+            final boolean sendAnon = isAnonymous;
+            final WallItem repSnap = replyToItem;
+            final long repId = repSnap != null ? repSnap.id : 0L;
+            final String repQuote = (repSnap != null && replyQuoteText != null) ? replyQuoteText : "";
+            final String safeCaption = caption != null ? caption.trim() : "";
+            final int total = Math.min(10, uris.size());
+            clearReplyOrEdit();
+            showBulletin(parentFragment, isRu()
+                    ? ("Загрузка альбома (0/" + total + ")...")
+                    : ("Uploading album (0/" + total + ")..."));
+
+            netPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Context ctx = ApplicationLoader.applicationContext;
+                        if (ctx == null) return;
+                        android.content.ContentResolver cr = ctx.getContentResolver();
+                        JSONArray uploadedArr = new JSONArray();
+                        for (int i = 0; i < total; i++) {
+                            Uri uri = uris.get(i);
+                            if (uri == null) continue;
+                            Bitmap bmp = null;
+                            HttpURLConnection conn = null;
+                            try {
+                                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                                bounds.inJustDecodeBounds = true;
+                                try (InputStream is = cr.openInputStream(uri)) {
+                                    if (is == null) continue;
+                                    BitmapFactory.decodeStream(is, null, bounds);
+                                }
+                                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue;
+                                int sample = 1;
+                                while ((bounds.outWidth / sample) > PHOTO_MAX_DIMENSION * 2
+                                        || (bounds.outHeight / sample) > PHOTO_MAX_DIMENSION * 2) {
+                                    sample *= 2;
+                                }
+                                BitmapFactory.Options opts = new BitmapFactory.Options();
+                                opts.inSampleSize = sample;
+                                try (InputStream is = cr.openInputStream(uri)) {
+                                    if (is == null) continue;
+                                    bmp = BitmapFactory.decodeStream(is, null, opts);
+                                }
+                                if (bmp == null) continue;
+                                int w = bmp.getWidth();
+                                int h = bmp.getHeight();
+                                int maxSide = Math.max(w, h);
+                                if (maxSide > PHOTO_MAX_DIMENSION) {
+                                    float scale = (float) PHOTO_MAX_DIMENSION / (float) maxSide;
+                                    int nw = Math.max(1, Math.round(w * scale));
+                                    int nh = Math.max(1, Math.round(h * scale));
+                                    Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                                    if (scaled != bmp) {
+                                        bmp.recycle();
+                                        bmp = scaled;
+                                    }
+                                    w = nw;
+                                    h = nh;
+                                }
+                                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos);
+                                if (baos.size() > 1500 * 1024) {
+                                    baos.reset();
+                                    bmp.compress(Bitmap.CompressFormat.JPEG, 65, baos);
+                                }
+                                byte[] jpg = baos.toByteArray();
+                                bmp.recycle();
+                                bmp = null;
+                                if (jpg.length <= 16 || jpg.length > PHOTO_MAX_UPLOAD_BYTES) continue;
+
+                                conn = (HttpURLConnection) new URL(SERVER_URL + "/api/wall/photo").openConnection();
+                                conn.setRequestMethod("POST");
+                                conn.setConnectTimeout(12000);
+                                conn.setReadTimeout(25000);
+                                conn.setDoOutput(true);
+                                conn.setFixedLengthStreamingMode(jpg.length);
+                                conn.setRequestProperty("X-User-Id", String.valueOf(selfId));
+                                conn.setRequestProperty("X-Auth-Token", token);
+                                conn.setRequestProperty("Content-Type", "image/jpeg");
+                                try (OutputStream os = conn.getOutputStream()) {
+                                    os.write(jpg);
+                                }
+                                int code = conn.getResponseCode();
+                                InputStream ris = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                                StringBuilder sb = new StringBuilder();
+                                if (ris != null) {
+                                    try (BufferedReader br = new BufferedReader(new InputStreamReader(ris, "UTF-8"))) {
+                                        String line;
+                                        while ((line = br.readLine()) != null) sb.append(line);
+                                    }
+                                }
+                                JSONObject res = new JSONObject(sb.toString());
+                                if (!res.optBoolean("ok", false)) continue;
+                                String sha = res.optString("sha256", "");
+                                if (sha.isEmpty()) continue;
+                                try {
+                                    File dir = new File(ctx.getCacheDir(), "exterawall_photo_cache");
+                                    if (!dir.exists()) dir.mkdirs();
+                                    try (FileOutputStream fos = new FileOutputStream(new File(dir, sha))) {
+                                        fos.write(jpg);
+                                    }
+                                    Bitmap cachedBm = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+                                    if (cachedBm != null) photoBitmapCache.put(sha, cachedBm);
+                                } catch (Throwable ignored) {}
+                                JSONObject pObj = new JSONObject();
+                                pObj.put("type", "photo");
+                                pObj.put("sha256", sha);
+                                pObj.put("w", res.optInt("width", w));
+                                pObj.put("h", res.optInt("height", h));
+                                pObj.put("size", jpg.length);
+                                pObj.put("mime_type", "image/jpeg");
+                                uploadedArr.put(pObj);
+                            } finally {
+                                if (bmp != null && !bmp.isRecycled()) {
+                                    try { bmp.recycle(); } catch (Throwable ignored) {}
+                                }
+                                if (conn != null) conn.disconnect();
+                            }
+                        }
+
+                        if (uploadedArr.length() == 0) {
+                            AndroidUtilities.runOnUIThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    showBulletin(parentFragment, isRu() ? "Не удалось загрузить фото" : "Failed to upload photos");
+                                }
+                            });
+                            return;
+                        }
+                        if (uploadedArr.length() == 1) {
+                            final JSONObject single = uploadedArr.getJSONObject(0);
+                            AndroidUtilities.runOnUIThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    sendMediaPost(single, 0, safeCaption);
+                                }
+                            });
+                            return;
+                        }
+
+                        JSONObject body = new JSONObject();
+                        body.put("author_id", selfId);
+                        body.put("author_name", finalName);
+                        body.put("author_username", finalUsername);
+                        body.put("is_anonymous", sendAnon);
+                        body.put("text", safeCaption);
+                        body.put("photos", uploadedArr);
+                        if (repId > 0L) body.put("reply_to_id", repId);
+                        if (repId > 0L && !repQuote.isEmpty()) body.put("reply_quote", repQuote);
+
+                        String raw = httpRequest("POST", SERVER_URL + "/api/wall/" + dialogId + "/album", body.toString(), selfId);
+                        final JSONObject res = new JSONObject(raw);
+                        if (!res.optBoolean("ok", false)) {
+                            final String err = buildPostError(res);
+                            AndroidUtilities.runOnUIThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    handlePostError(err);
+                                }
+                            });
+                            return;
+                        }
+                        JSONArray postsArr = res.optJSONArray("posts");
+                        final List<WallItem> newItems = new ArrayList<>();
+                        if (postsArr != null) {
+                            for (int pi = 0; pi < postsArr.length(); pi++) {
+                                JSONObject po = postsArr.optJSONObject(pi);
+                                if (po != null) newItems.add(parseWallItem(po));
+                            }
+                        }
+                        AndroidUtilities.runOnUIThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!newItems.isEmpty()) {
+                                    // items is newest-first; insert in reverse so group_index 0 ends up first
+                                    for (int pi = newItems.size() - 1; pi >= 0; pi--) {
+                                        items.add(0, newItems.get(pi));
+                                    }
+                                    lastWallJson = "";
+                                    rebuildDisplayItems();
+                                    adapter.notifyDataSetChanged();
+                                    emptyView.setVisibility(GONE);
+                                    updateDatePill();
+                                    if (parentFragment instanceof ProfileActivity) {
+                                        updateProfileCounter((ProfileActivity) parentFragment, sml);
+                                    }
+                                    try { listView.scrollToPosition(0); } catch (Throwable ignored) {}
+                                }
+                                showBulletin(parentFragment, isRu()
+                                        ? ("Альбом опубликован (" + newItems.size() + " фото)")
+                                        : ("Album posted (" + newItems.size() + " photos)"));
+                            }
+                        });
+                    } catch (Throwable t) {
+                        Log.w(TAG, "compressAndUploadAlbum error: " + t.getMessage());
+                        AndroidUtilities.runOnUIThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                showBulletin(parentFragment, isRu() ? "Не удалось отправить альбом" : "Failed to post album");
+                            }
+                        });
+                    }
+                }
+            });
+        }
+
+        private void showPhotoViewerDialog(Bitmap bm) {
+            try {
+                Context ctx = parentFragment != null && parentFragment.getParentActivity() != null
+                        ? parentFragment.getParentActivity()
+                        : ApplicationLoader.applicationContext;
+                if (ctx == null) return;
+                final android.app.Dialog d = new android.app.Dialog(ctx, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                FrameLayout root = new FrameLayout(ctx);
+                root.setBackgroundColor(Color.BLACK);
+                ImageView full = new ImageView(ctx);
+                full.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                full.setImageBitmap(bm);
+                root.addView(full, LayoutHelper.createFrameMatchParent());
+                root.setOnClickListener(new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        try { d.dismiss(); } catch (Throwable ignored) {}
+                    }
+                });
+                d.setContentView(root);
+                d.show();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private Bitmap decodeSafeBitmap(File f, int maxSide) {
+            if (f == null || !f.exists() || f.length() <= 16L || f.length() > 4L * 1024L * 1024L) {
+                return null;
+            }
+            try {
+                BitmapFactory.Options b = new BitmapFactory.Options();
+                b.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(f.getAbsolutePath(), b);
+                if (b.outWidth <= 0 || b.outHeight <= 0) return null;
+                if (b.outWidth > 4096 || b.outHeight > 4096 || ((long) b.outWidth * (long) b.outHeight) > 16000000L) {
+                    return null;
+                }
+                int sample = 1;
+                int target = Math.max(128, maxSide);
+                while ((b.outWidth / sample) > target * 2 || (b.outHeight / sample) > target * 2) {
+                    sample *= 2;
+                }
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                return BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        private void showAlbumViewerDialog(final List<WallItem> album, final int startIdx) {
+            if (album == null || album.isEmpty()) return;
+            try {
+                Context ctx = parentFragment != null && parentFragment.getParentActivity() != null
+                        ? parentFragment.getParentActivity()
+                        : ApplicationLoader.applicationContext;
+                if (ctx == null) return;
+                final android.app.Dialog d = new android.app.Dialog(ctx, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                final FrameLayout root = new FrameLayout(ctx);
+                root.setBackgroundColor(Color.BLACK);
+
+                final int[] cur = new int[]{Math.max(0, Math.min(startIdx, album.size() - 1))};
+                final ImageView full = new ImageView(ctx);
+                full.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                root.addView(full, LayoutHelper.createFrameMatchParent());
+
+                final TextView counter = new TextView(ctx);
+                counter.setTextColor(Color.WHITE);
+                counter.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                counter.setTypeface(Typeface.DEFAULT_BOLD);
+                counter.setPadding(dp(14), dp(6), dp(14), dp(6));
+                GradientDrawable cBg = new GradientDrawable();
+                cBg.setColor(0x66000000);
+                cBg.setCornerRadius(dp(16));
+                counter.setBackground(cBg);
+                FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                cLp.topMargin = dp(24);
+                root.addView(counter, cLp);
+
+                final Runnable showCur = new Runnable() {
+                    @Override
+                    public void run() {
+                        counter.setText((cur[0] + 1) + " / " + album.size());
+                        WallItem wi = album.get(cur[0]);
+                        String sha = wi != null && wi.media != null ? wi.media.optString("sha256", "").trim().toLowerCase(Locale.US) : "";
+                        Bitmap bm = !sha.isEmpty() ? photoBitmapCache.get(sha) : null;
+                        if (bm == null && !sha.isEmpty()) {
+                            File cf = getWallPhotoCacheFile(sha, deletedPhotoHashes.contains(sha));
+                            bm = decodeSafeBitmap(cf, 1280);
+                            if (bm != null) photoBitmapCache.put(sha, bm);
+                        }
+                        full.setImageBitmap(bm);
+                        if (bm == null && wi != null) ensureWallPhotoDownloaded(wi);
+                    }
+                };
+                showCur.run();
+
+                final float[] downX = new float[]{0f};
+                root.setOnTouchListener(new OnTouchListener() {
+                    @Override
+                    public boolean onTouch(View v, MotionEvent ev) {
+                        int action = ev.getActionMasked();
+                        if (action == MotionEvent.ACTION_DOWN) {
+                            downX[0] = ev.getX();
+                            return true;
+                        } else if (action == MotionEvent.ACTION_UP) {
+                            float dx = ev.getX() - downX[0];
+                            if (Math.abs(dx) > dp(48)) {
+                                if (dx < 0 && cur[0] < album.size() - 1) {
+                                    cur[0]++;
+                                    showCur.run();
+                                } else if (dx > 0 && cur[0] > 0) {
+                                    cur[0]--;
+                                    showCur.run();
+                                }
+                            } else {
+                                try { d.dismiss(); } catch (Throwable ignored) {}
+                            }
+                            return true;
+                        }
+                        return true;
+                    }
+                });
+
+                d.setContentView(root);
+                d.show();
+            } catch (Throwable ignored) {}
+        }
+
+        private final class RoundedPhotoTile extends ImageView {
+            private final android.graphics.Path clipPath = new android.graphics.Path();
+            private final android.graphics.RectF clipRect = new android.graphics.RectF();
+            private float[] radii = new float[8];
+
+            RoundedPhotoTile(Context context) {
+                super(context);
+                setScaleType(ScaleType.CENTER_CROP);
+            }
+
+            void setCornerRadii(float tl, float tr, float br, float bl) {
+                radii[0] = tl; radii[1] = tl;
+                radii[2] = tr; radii[3] = tr;
+                radii[4] = br; radii[5] = br;
+                radii[6] = bl; radii[7] = bl;
+                invalidate();
+            }
+
+            @Override
+            protected void onDraw(Canvas canvas) {
+                int w = getWidth();
+                int h = getHeight();
+                if (w > 0 && h > 0) {
+                    clipRect.set(0f, 0f, w, h);
+                    clipPath.reset();
+                    clipPath.addRoundRect(clipRect, radii, android.graphics.Path.Direction.CW);
+                    canvas.save();
+                    canvas.clipPath(clipPath);
+                    super.onDraw(canvas);
+                    canvas.restore();
+                } else {
+                    super.onDraw(canvas);
+                }
+            }
+        }
+
+        private final class AlbumRect {
+            int x, y, w, h;
+            boolean top, bottom, left, right;
+            AlbumRect(int x, int y, int w, int h, boolean top, boolean bottom, boolean left, boolean right) {
+                this.x = x; this.y = y; this.w = w; this.h = h;
+                this.top = top; this.bottom = bottom; this.left = left; this.right = right;
+            }
+        }
+
+        private List<AlbumRect> layoutAlbumTiles(List<WallItem> photos, int availW) {
+            List<AlbumRect> out = new ArrayList<>();
+            int n = photos.size();
+            if (n <= 0 || availW <= 0) return out;
+            int gap = dp(2);
+            float[] ratios = new float[n];
+            for (int i = 0; i < n; i++) {
+                WallItem wi = photos.get(i);
+                int pw = wi != null && wi.media != null ? Math.max(1, wi.media.optInt("w", 800)) : 800;
+                int ph = wi != null && wi.media != null ? Math.max(1, wi.media.optInt("h", 600)) : 600;
+                if (wi != null && wi.media != null && deletedPhotoHashes.contains(wi.media.optString("sha256", "").toLowerCase(Locale.US))) {
+                    pw = 16; ph = 9;
+                }
+                ratios[i] = Math.max(0.55f, Math.min(2.1f, (float) pw / (float) ph));
+            }
+
+            if (n == 2) {
+                if (ratios[0] > 1.35f && ratios[1] > 1.35f) {
+                    int h0 = Math.max(dp(90), Math.min(dp(180), Math.round(availW / ratios[0])));
+                    int h1 = Math.max(dp(90), Math.min(dp(180), Math.round(availW / ratios[1])));
+                    out.add(new AlbumRect(0, 0, availW, h0, true, false, true, true));
+                    out.add(new AlbumRect(0, h0 + gap, availW, h1, false, true, true, true));
+                } else {
+                    int wSum = availW - gap;
+                    int h = Math.max(dp(120), Math.min(dp(230), Math.round(wSum / (ratios[0] + ratios[1]))));
+                    int w0 = Math.round(wSum * ratios[0] / (ratios[0] + ratios[1]));
+                    int w1 = wSum - w0;
+                    out.add(new AlbumRect(0, 0, w0, h, true, true, true, false));
+                    out.add(new AlbumRect(w0 + gap, 0, w1, h, true, true, false, true));
+                }
+                return out;
+            }
+            if (n == 3) {
+                if (ratios[0] < 0.85f) {
+                    int totalH = Math.max(dp(190), Math.min(dp(290), Math.round(availW * 0.88f)));
+                    int w0 = Math.round((availW - gap) * 0.58f);
+                    int w1 = availW - gap - w0;
+                    int h1 = (totalH - gap) / 2;
+                    int h2 = totalH - gap - h1;
+                    out.add(new AlbumRect(0, 0, w0, totalH, true, true, true, false));
+                    out.add(new AlbumRect(w0 + gap, 0, w1, h1, true, false, false, true));
+                    out.add(new AlbumRect(w0 + gap, h1 + gap, w1, h2, false, true, false, true));
+                } else {
+                    int hTop = Math.max(dp(120), Math.min(dp(210), Math.round(availW / Math.max(1.2f, ratios[0]))));
+                    int wRow = availW - gap;
+                    int hBot = Math.max(dp(90), Math.min(dp(150), Math.round(wRow / (ratios[1] + ratios[2]))));
+                    int w1 = Math.round(wRow * ratios[1] / (ratios[1] + ratios[2]));
+                    int w2 = wRow - w1;
+                    out.add(new AlbumRect(0, 0, availW, hTop, true, false, true, true));
+                    out.add(new AlbumRect(0, hTop + gap, w1, hBot, false, true, true, false));
+                    out.add(new AlbumRect(w1 + gap, hTop + gap, w2, hBot, false, true, false, true));
+                }
+                return out;
+            }
+            if (n == 4) {
+                int wRow = availW - gap;
+                int h0 = Math.max(dp(96), Math.min(dp(165), Math.round(wRow / (ratios[0] + ratios[1]))));
+                int h1 = Math.max(dp(96), Math.min(dp(165), Math.round(wRow / (ratios[2] + ratios[3]))));
+                int w0 = Math.round(wRow * ratios[0] / (ratios[0] + ratios[1]));
+                int w2 = Math.round(wRow * ratios[2] / (ratios[2] + ratios[3]));
+                out.add(new AlbumRect(0, 0, w0, h0, true, false, true, false));
+                out.add(new AlbumRect(w0 + gap, 0, wRow - w0, h0, true, false, false, true));
+                out.add(new AlbumRect(0, h0 + gap, w2, h1, false, true, true, false));
+                out.add(new AlbumRect(w2 + gap, h0 + gap, wRow - w2, h1, false, true, false, true));
+                return out;
+            }
+            // 5..10 photos: balanced rows of 2-3 photos
+            int[] rowCounts;
+            if (n == 5) rowCounts = new int[]{2, 3};
+            else if (n == 6) rowCounts = new int[]{2, 2, 2};
+            else if (n == 7) rowCounts = new int[]{2, 2, 3};
+            else if (n == 8) rowCounts = new int[]{2, 3, 3};
+            else if (n == 9) rowCounts = new int[]{3, 3, 3};
+            else rowCounts = new int[]{2, 2, 3, 3};
+
+            int curIdx = 0;
+            int y = 0;
+            for (int r = 0; r < rowCounts.length; r++) {
+                int rc = Math.min(rowCounts[r], n - curIdx);
+                if (rc <= 0) break;
+                float sumR = 0f;
+                for (int c = 0; c < rc; c++) sumR += ratios[curIdx + c];
+                int wAvail = availW - gap * (rc - 1);
+                int rowH = Math.max(dp(72), Math.min(dp(155), Math.round(wAvail / sumR)));
+                int x = 0;
+                for (int c = 0; c < rc; c++) {
+                    int tw = (c == rc - 1) ? (availW - x) : Math.max(dp(48), Math.round(wAvail * ratios[curIdx + c] / sumR));
+                    out.add(new AlbumRect(x, y, tw, rowH, r == 0, r == rowCounts.length - 1, c == 0, c == rc - 1));
+                    x += tw + gap;
+                }
+                y += rowH + gap;
+                curIdx += rc;
+            }
+            return out;
+        }
+
+        private final class WallAlbumRowView extends FrameLayout {
+            private final BackupImageView avatarView;
+            private final AvatarDrawable avatarDrawable;
+            private final LinearLayout bubble;
+            private final TextView authorTv;
+            private final FrameLayout mosaicWrap;
+            private final TextView overlayTimeTv;
+            private final TextView captionTv;
+            private final TextView bottomTimeTv;
+            private WallItem boundItem;
+            private String lastMosaicKey = "";
+            private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
+
+            WallAlbumRowView(Context ctx) {
+                super(ctx);
+                setPadding(dp(8), dp(4), dp(40), dp(4));
+
+                avatarDrawable = new AvatarDrawable();
+                avatarView = new BackupImageView(ctx);
+                avatarView.setRoundRadius(dp(19));
+                FrameLayout.LayoutParams avLp = new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.LEFT | Gravity.BOTTOM);
+                addView(avatarView, avLp);
+
+                bubble = new LinearLayout(ctx);
+                bubble.setOrientation(LinearLayout.VERTICAL);
+                bubble.setPadding(dp(4), dp(5), dp(4), dp(4));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(dp(16));
+                bg.setColor(wallColor(Theme.key_chat_inBubble, 0xFF212B36));
+                bubble.setBackground(bg);
+                FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(-2, -2, Gravity.LEFT | Gravity.TOP);
+                bLp.leftMargin = dp(44);
+                addView(bubble, bLp);
+
+                authorTv = new TextView(ctx);
+                authorTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+                authorTv.setTypeface(Typeface.DEFAULT_BOLD);
+                authorTv.setMaxLines(1);
+                authorTv.setEllipsize(TextUtils.TruncateAt.END);
+                authorTv.setPadding(dp(7), dp(1), dp(7), dp(4));
+                bubble.addView(authorTv, LayoutHelper.createLinear(-2, -2));
+
+                mosaicWrap = new FrameLayout(ctx);
+                bubble.addView(mosaicWrap, LayoutHelper.createLinear(-2, -2));
+
+                overlayTimeTv = new TextView(ctx);
+                overlayTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+                overlayTimeTv.setTextColor(Color.WHITE);
+                overlayTimeTv.setPadding(dp(7), dp(2), dp(7), dp(2));
+                GradientDrawable otBg = new GradientDrawable();
+                otBg.setColor(0x78000000);
+                otBg.setCornerRadius(dp(9));
+                overlayTimeTv.setBackground(otBg);
+
+                captionTv = new TextView(ctx);
+                captionTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                captionTv.setTextColor(wallColor(Theme.key_chat_messageTextIn, Color.WHITE));
+                captionTv.setPadding(dp(7), dp(5), dp(7), dp(0));
+                bubble.addView(captionTv, LayoutHelper.createLinear(-2, -2));
+
+                bottomTimeTv = new TextView(ctx);
+                bottomTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+                bottomTimeTv.setTextColor(wallColor(Theme.key_chat_inTimeText, 0xFF8E99A4));
+                bottomTimeTv.setGravity(Gravity.RIGHT);
+                bottomTimeTv.setPadding(dp(7), dp(2), dp(7), dp(2));
+                bubble.addView(bottomTimeTv, LayoutHelper.createLinear(-1, -2));
+            }
+
+            void bind(final WallItem item) {
+                this.boundItem = item;
+                if (item == null || item.albumItems == null || item.albumItems.isEmpty()) return;
+
+                if (bubble.getBackground() instanceof GradientDrawable) {
+                    ((GradientDrawable) bubble.getBackground()).setColor(wallColor(Theme.key_chat_inBubble, 0xFF212B36));
+                }
+                captionTv.setTextColor(wallColor(Theme.key_chat_messageTextIn, Color.WHITE));
+                bottomTimeTv.setTextColor(wallColor(Theme.key_chat_inTimeText, 0xFF8E99A4));
+
+                String displayAuthor = item.isAnonymous ? anonDisplayName(item) : (item.authorName != null ? item.authorName : "User");
+                authorTv.setText(displayAuthor);
+                try {
+                    int nameColor = item.isAnonymous
+                            ? wallColor(Theme.key_chat_messagePanelText, 0xFF6AB2F2)
+                            : AvatarDrawable.getColorForId(item.authorId);
+                    authorTv.setTextColor(nameColor);
+                } catch (Throwable ignored) {
+                    authorTv.setTextColor(wallColor(Theme.key_chat_messagePanelText, 0xFF6AB2F2));
+                }
+
+                try {
+                    if (item.isAnonymous) {
+                        avatarDrawable.setInfo(ANON_AUTHOR_ID + item.anonNumber, displayAuthor, null);
+                        avatarView.setImageDrawable(avatarDrawable);
+                    } else {
+                        TLObject u = MessagesController.getInstance(account).getUser(item.authorId);
+                        if (u != null) {
+                            avatarDrawable.setInfo(account, u);
+                            avatarView.setForUserOrChat(u, avatarDrawable);
+                        } else {
+                            avatarDrawable.setInfo(item.authorId, displayAuthor, null);
+                            avatarView.setImageDrawable(avatarDrawable);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+
+                String timeStr = timeFmt.format(new java.util.Date(item.createdAt * 1000L));
+                boolean hasCap = item.text != null && !item.text.trim().isEmpty();
+                captionTv.setVisibility(hasCap ? VISIBLE : GONE);
+                bottomTimeTv.setVisibility(hasCap ? VISIBLE : GONE);
+                if (hasCap) {
+                    captionTv.setText(item.text.trim());
+                    bottomTimeTv.setText(timeStr);
+                }
+
+                final List<WallItem> photos = item.albumItems;
+                int screenW = getResources().getDisplayMetrics().widthPixels;
+                int maxGridW = Math.max(dp(200), Math.min(dp(292), screenW - dp(104)));
+                StringBuilder keySb = new StringBuilder();
+                keySb.append(item.id).append(':').append(maxGridW).append(':').append(hasCap ? '1' : '0').append(':').append(photos.size());
+                for (int i = 0; i < photos.size(); i++) {
+                    WallItem pi = photos.get(i);
+                    String sha = pi != null && pi.media != null ? pi.media.optString("sha256", "") : "";
+                    keySb.append('|').append(sha).append(':').append(deletedPhotoHashes.contains(sha.toLowerCase(Locale.US)) ? 'D' : 'O');
+                }
+                String newMosaicKey = keySb.toString();
+                if (newMosaicKey.equals(lastMosaicKey) && mosaicWrap.getChildCount() >= photos.size()) {
+                    // Only populate any tile that finished downloading after previous bind
+                    for (int i = 0; i < photos.size() && i < mosaicWrap.getChildCount(); i++) {
+                        View child = mosaicWrap.getChildAt(i);
+                        if (child instanceof RoundedPhotoTile && ((RoundedPhotoTile) child).getDrawable() == null) {
+                            WallItem pi = photos.get(i);
+                            String sha = pi != null && pi.media != null ? pi.media.optString("sha256", "").trim().toLowerCase(Locale.US) : "";
+                            if (!sha.isEmpty()) {
+                                Bitmap bm = photoBitmapCache.get(sha);
+                                if (bm == null) {
+                                    bm = decodeSafeBitmap(getWallPhotoCacheFile(sha, deletedPhotoHashes.contains(sha)), 512);
+                                    if (bm != null) photoBitmapCache.put(sha, bm);
+                                }
+                                if (bm != null) ((RoundedPhotoTile) child).setImageBitmap(bm);
+                            }
+                        }
+                    }
+                    if (!hasCap) overlayTimeTv.setText(timeStr);
+                    return;
+                }
+                lastMosaicKey = newMosaicKey;
+
+                List<AlbumRect> rects = layoutAlbumTiles(photos, maxGridW);
+                int totalH = 0;
+                for (AlbumRect r : rects) totalH = Math.max(totalH, r.y + r.h);
+
+                mosaicWrap.removeAllViews();
+                LinearLayout.LayoutParams mwLp = LayoutHelper.createLinear(-2, -2);
+                mwLp.width = maxGridW;
+                mwLp.height = totalH;
+                mosaicWrap.setLayoutParams(mwLp);
+
+                float outerR = dp(12);
+                float innerR = dp(2);
+                for (int i = 0; i < photos.size() && i < rects.size(); i++) {
+                    final int tileIdx = i;
+                    WallItem pi = photos.get(i);
+                    AlbumRect r = rects.get(i);
+                    RoundedPhotoTile tile = new RoundedPhotoTile(getContext());
+                    tile.setBackgroundColor(0xFF1A222C);
+                    tile.setCornerRadii(
+                            (r.top && r.left) ? outerR : innerR,
+                            (r.top && r.right) ? outerR : innerR,
+                            (r.bottom && r.right) ? outerR : innerR,
+                            (r.bottom && r.left) ? outerR : innerR
+                    );
+                    String sha = pi != null && pi.media != null ? pi.media.optString("sha256", "").trim().toLowerCase(Locale.US) : "";
+                    if (!sha.isEmpty()) {
+                        Bitmap bm = photoBitmapCache.get(sha);
+                        if (bm == null) {
+                            File cf = getWallPhotoCacheFile(sha, deletedPhotoHashes.contains(sha));
+                            bm = decodeSafeBitmap(cf, 512);
+                            if (bm != null) photoBitmapCache.put(sha, bm);
+                        }
+                        if (bm != null) tile.setImageBitmap(bm);
+                    }
+                    tile.setOnClickListener(new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            showAlbumViewerDialog(photos, tileIdx);
+                        }
+                    });
+                    tile.setOnLongClickListener(new OnLongClickListener() {
+                        @Override
+                        public boolean onLongClick(View v) {
+                            showPostActions(bubble, item);
+                            return true;
+                        }
+                    });
+                    FrameLayout.LayoutParams tLp = new FrameLayout.LayoutParams(r.w, r.h, Gravity.LEFT | Gravity.TOP);
+                    tLp.leftMargin = r.x;
+                    tLp.topMargin = r.y;
+                    mosaicWrap.addView(tile, tLp);
+                }
+                if (!hasCap) {
+                    overlayTimeTv.setText(timeStr);
+                    FrameLayout.LayoutParams otLp = new FrameLayout.LayoutParams(-2, -2, Gravity.RIGHT | Gravity.BOTTOM);
+                    otLp.rightMargin = dp(6);
+                    otLp.bottomMargin = dp(6);
+                    mosaicWrap.addView(overlayTimeTv, otLp);
+                }
+                captionTv.setMaxWidth(maxGridW);
+
+                OnClickListener menuClick = new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showPostActions(bubble, item);
+                    }
+                };
+                OnLongClickListener menuLong = new OnLongClickListener() {
+                    @Override
+                    public boolean onLongClick(View v) {
+                        showPostActions(bubble, item);
+                        return true;
+                    }
+                };
+                bubble.setOnClickListener(menuClick);
+                bubble.setOnLongClickListener(menuLong);
+                authorTv.setOnClickListener(new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!item.isAnonymous && item.authorId > 0L && parentFragment != null) {
+                            try {
+                                Bundle args = new Bundle();
+                                args.putLong("user_id", item.authorId);
+                                parentFragment.presentFragment(new ProfileActivity(args));
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                });
             }
         }
     }
@@ -10629,15 +12256,34 @@ public class Main {
             }
         }
 
-        void hideUnneededButtons() {
+        void ensureAttachButtonVisible() {
             try {
                 View ab = getAttachButton();
-                if (ab != null) {
+                if (ab != null && ab.getVisibility() != View.GONE) {
                     ab.setVisibility(View.GONE);
                     ab.setEnabled(false);
                 }
+                View customAttach = findViewWithTag("exterawall_attach_btn");
+                if (customAttach != null) {
+                    if (customAttach.getVisibility() != View.VISIBLE) {
+                        customAttach.setVisibility(View.VISIBLE);
+                    }
+                    if (customAttach.getAlpha() < 0.99f) {
+                        customAttach.setAlpha(1f);
+                    }
+                }
             } catch (Throwable ignored) {
             }
+        }
+
+        @Override
+        public void onLayout(boolean changed, int l, int t, int r, int b) {
+            super.onLayout(changed, l, t, r, b);
+            ensureAttachButtonVisible();
+        }
+
+        void hideUnneededButtons() {
+            ensureAttachButtonVisible();
             try {
                 View av = getAudioVideoButtonContainer();
                 if (av != null) {
@@ -10647,7 +12293,7 @@ public class Main {
             } catch (Throwable ignored) {
             }
             String[] extraFields = new String[]{
-                    "attachLayout", "giftButton", "botButton", "cancelBotButton",
+                    "giftButton", "botButton", "cancelBotButton",
                     "botCommandsMenuButton", "botWebViewButton", "suggestButton",
                     "expandStickersButton"
             };
@@ -12075,10 +13721,19 @@ public class Main {
                 }
             }
             if (item.media != null && fMsgMedia != null) {
-                Object mediaObj = buildTlMediaDocument(item.media, item.freshDoc, account);
-                if (mediaObj != null) {
-                    fMsgMedia.set(msg, mediaObj);
-                    flags |= 512; // MESSAGE_FLAG_HAS_MEDIA
+                String mType = item.media.optString("type", "");
+                if ("photo".equals(mType)) {
+                    Object photoMedia = buildTlMediaPhoto(item.media, item, msg, account);
+                    if (photoMedia != null) {
+                        fMsgMedia.set(msg, photoMedia);
+                        flags |= 512; // MESSAGE_FLAG_HAS_MEDIA
+                    }
+                } else {
+                    Object mediaObj = buildTlMediaDocument(item.media, item.freshDoc, account);
+                    if (mediaObj != null) {
+                        fMsgMedia.set(msg, mediaObj);
+                        flags |= 512; // MESSAGE_FLAG_HAS_MEDIA
+                    }
                 }
             }
             if (item.reactions != null && !item.reactions.isEmpty() && fMsgReactions != null) {
@@ -16641,6 +18296,127 @@ public class Main {
                 try { in.close(); } catch (Throwable ignored) {
                 }
             }
+        }
+    }
+
+    private static File getWallPhotoCacheFile(String sha, boolean isDeleted) {
+        if (sha == null || sha.length() != 64) return null;
+        try {
+            Context ctx = ApplicationLoader.applicationContext;
+            if (ctx == null) return null;
+            File dir = new File(ctx.getCacheDir(), "exterawall_photo_cache");
+            if (!dir.exists()) dir.mkdirs();
+            return new File(dir, isDeleted ? ("deleted_" + sha + ".png") : sha);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void copyFileSimple(File src, File dst) {
+        if (src == null || dst == null || !src.exists() || src.length() <= 16L) return;
+        if (dst.exists() && dst.length() == src.length()) return;
+        try {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            File tmp = new File(dst.getAbsolutePath() + ".ewcp");
+            try (FileInputStream fis = new FileInputStream(src); FileOutputStream fos = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
+            }
+            if (!tmp.renameTo(dst)) tmp.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object buildTlMediaPhoto(JSONObject m, WallItem item, Object msg, int account) {
+        if (m == null || item == null) return null;
+        try {
+            String sha = m.optString("sha256", "").trim().toLowerCase(Locale.US);
+            boolean isDel = deletedPhotoHashes.contains(sha);
+            int w = isDel ? 1280 : Math.max(1, m.optInt("w", 800));
+            int h = isDel ? 720 : Math.max(1, m.optInt("h", 600));
+            int sz = Math.max(1, m.optInt("size", 1024));
+            long photoId = 9000000000000L + Math.abs(item.id != 0L ? item.id : System.currentTimeMillis());
+
+            File cached = getWallPhotoCacheFile(sha, isDel);
+            if (cached != null && cached.exists() && cached.length() > 16L) {
+                sz = (int) cached.length();
+            }
+
+            Class<?> cMediaPhoto = Class.forName("org.telegram.tgnet.TLRPC$TL_messageMediaPhoto");
+            Class<?> cPhoto = Class.forName("org.telegram.tgnet.TLRPC$TL_photo");
+            Class<?> cPhotoSize = Class.forName("org.telegram.tgnet.TLRPC$TL_photoSize");
+            Class<?> cFileLoc = Class.forName("org.telegram.tgnet.TLRPC$TL_fileLocationToBeDeprecated");
+
+            Object loc = cFileLoc.getDeclaredConstructor().newInstance();
+            Field fVol = findField(cFileLoc, "volume_id");
+            Field fLocId = findField(cFileLoc, "local_id");
+            Field fDcLoc = findField(cFileLoc, "dc_id");
+            if (fVol != null) fVol.setLong(loc, -photoId);
+            if (fLocId != null) fLocId.setInt(loc, 1);
+            if (fDcLoc != null) fDcLoc.setInt(loc, 2);
+
+            Object pSize = cPhotoSize.getDeclaredConstructor().newInstance();
+            Field fType = findField(cPhotoSize, "type");
+            Field fW = findField(cPhotoSize, "w");
+            Field fH = findField(cPhotoSize, "h");
+            Field fSize = findField(cPhotoSize, "size");
+            Field fLoc = findField(cPhotoSize, "location");
+            if (fType != null) fType.set(pSize, "x");
+            if (fW != null) fW.setInt(pSize, w);
+            if (fH != null) fH.setInt(pSize, h);
+            if (fSize != null) fSize.setInt(pSize, sz);
+            if (fLoc != null) fLoc.set(pSize, loc);
+
+            // Place the cached photo where Telegram's FileLoader/ImageReceiver actually expects it
+            // so ChatMessageCell renders the photo natively without showing a download spinner.
+            if (cached != null && cached.exists() && cached.length() > 16L) {
+                try {
+                    File tgTarget = FileLoader.getInstance(account).getPathToAttach((TLObject) pSize, true);
+                    if (tgTarget != null) {
+                        copyFileSimple(cached, tgTarget);
+                    }
+                    File tgTarget2 = FileLoader.getInstance(account).getPathToAttach((TLObject) pSize, false);
+                    if (tgTarget2 != null && !tgTarget2.equals(tgTarget)) {
+                        copyFileSimple(cached, tgTarget2);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (msg != null) {
+                    Field fAttach = findField(msg.getClass(), "attachPath");
+                    if (fAttach != null) fAttach.set(msg, cached.getAbsolutePath());
+                }
+            }
+
+            Object photo = cPhoto.getDeclaredConstructor().newInstance();
+            Field fId = findField(cPhoto, "id");
+            Field fAh = findField(cPhoto, "access_hash");
+            Field fDc = findField(cPhoto, "dc_id");
+            Field fDate = findField(cPhoto, "date");
+            Field fRef = findField(cPhoto, "file_reference");
+            Field fSizes = findField(cPhoto, "sizes");
+            if (fId != null) fId.setLong(photo, photoId);
+            if (fAh != null) fAh.setLong(photo, 0L);
+            if (fDc != null) fDc.setInt(photo, 2);
+            if (fDate != null) fDate.setInt(photo, (int) item.createdAt);
+            if (fRef != null) fRef.set(photo, new byte[0]);
+            if (fSizes != null) {
+                ArrayList<Object> sizes = new ArrayList<>();
+                sizes.add(pSize);
+                fSizes.set(photo, sizes);
+            }
+
+            Object media = cMediaPhoto.getDeclaredConstructor().newInstance();
+            Field fPhoto = findField(cMediaPhoto, "photo");
+            Field fFlags = findField(cMediaPhoto, "flags");
+            if (fPhoto != null) fPhoto.set(media, photo);
+            if (fFlags != null) fFlags.setInt(media, 1);
+            return media;
+        } catch (Throwable t) {
+            Log.w(TAG, "buildTlMediaPhoto error: " + t.getMessage());
+            return null;
         }
     }
 
