@@ -30,7 +30,7 @@ __id__ = "ExteraWall"
 __name__ = "ExteraWall"
 __description__ = "[EN]: Message wall in your profile, just like good old Telegram. Open the Wall tab in any profile; authorize in plugin settings to post and react.\n\n[RU]: Стена сообщений в профиле, как в старом добром Telegram. Откройте вкладку «Стена» в любом профиле; для отправки записей и реакций авторизуйтесь в настройках плагина."
 __author__ = "@ExteraWall"
-__version__ = "1.3.14"
+__version__ = "1.4.0"
 __min_version__ = "13.1.1"
 __icon__ = "MaxExteraPluginsStickers/37"
 
@@ -159,6 +159,22 @@ class _DexLoader:
             self._methods["setAllowAnonymous"].invoke(None, bool(enabled))
         elif self.clazz is not None:
             self.clazz.setAllowAnonymous(bool(enabled))
+
+    def set_photos_enabled(self, enabled: bool):
+        if not self.loaded:
+            self.load()
+        if "setPhotosEnabled" in self._methods:
+            self._methods["setPhotosEnabled"].invoke(None, bool(enabled))
+        elif self.clazz is not None:
+            self.clazz.setPhotosEnabled(bool(enabled))
+
+    def open_photo_limit_dialog(self):
+        if not self.loaded:
+            self.load()
+        if "openPhotoLimitDialog" in self._methods:
+            self._methods["openPhotoLimitDialog"].invoke(None)
+        elif self.clazz is not None:
+            self.clazz.openPhotoLimitDialog()
 
     def fetch_settings_json(self) -> str:
         if not self.loaded:
@@ -1096,6 +1112,8 @@ class ExteraWall(BasePlugin):
                     updates.append(("whitelist_cooldown", bool(data["whitelist_cooldown"])))
                 if "allow_anonymous" in data and (now_m - self._local_setting_ts.get("allow_anonymous", 0.0)) > 5.0:
                     updates.append(("allow_anonymous", bool(data["allow_anonymous"])))
+                if "photos_enabled" in data and (now_m - self._local_setting_ts.get("photos_enabled", 0.0)) > 5.0:
+                    updates.append(("photos_enabled", bool(data["photos_enabled"])))
                 as_mode = str(data.get("antispam_mode") or "off")
                 as_map = {"off": 0, "delete_all": 1, "keep_first": 2}
                 if as_mode in as_map and (now_m - self._local_setting_ts.get("antispam_mode", 0.0)) > 5.0:
@@ -1181,6 +1199,19 @@ class ExteraWall(BasePlugin):
             self._dex.set_allow_anonymous(bool(enabled))
         except Exception as e:
             self.log(f"ExteraWall set_allow_anonymous error: {e}")
+
+    def _on_photos_enabled_change(self, enabled):
+        try:
+            self._local_setting_ts["photos_enabled"] = time.monotonic()
+            self._dex.set_photos_enabled(bool(enabled))
+        except Exception as e:
+            self.log(f"ExteraWall set_photos_enabled error: {e}")
+
+    def _on_photo_limit_click(self, _view):
+        try:
+            self._dex.open_photo_limit_dialog()
+        except Exception as e:
+            self.log(f"ExteraWall open_photo_limit_dialog error: {e}")
 
     def _on_cooldown_mode_change(self, new_index):
         try:
@@ -1383,6 +1414,46 @@ class ExteraWall(BasePlugin):
             ),
         )
 
+    def _photos_page(self):
+        ru = _is_ru()
+        return self._rows(
+            self._row(Header, text="Фотографии на стене" if ru else "Wall Photos"),
+            self._row(
+                Switch,
+                key="photos_enabled",
+                text="Разрешить отправку фото" if ru else "Allow photos",
+                subtext=(
+                    "Если выключено, другие пользователи не смогут отправлять фото на вашу стену"
+                    if ru
+                    else "When off, others cannot send photos to your wall"
+                ),
+                default=True,
+                icon="msg_media",
+                link_alias="photos_enabled",
+                on_change=self._on_photos_enabled_change,
+            ),
+            self._row(
+                Text,
+                text="Лимит фото на пользователя" if ru else "Photo limit per user",
+                subtext=(
+                    "0 — без лимита (считаются текущие фото на стене, включая анонимные)"
+                    if ru
+                    else "0 = unlimited (counts current photos on the wall, including anonymous)"
+                ),
+                icon="msg_gallery",
+                link_alias="photo_limit_per_user",
+                on_click=self._on_photo_limit_click,
+            ),
+            self._row(
+                Divider,
+                text=(
+                    "Ограничения действуют только для других пользователей — вы всегда можете публиковать фото на своей стене."
+                    if ru
+                    else "Limits apply only to other users — you can always post photos on your own wall."
+                ),
+            ),
+        )
+
     def _antispam_page(self):
         ru = _is_ru()
         return self._rows(
@@ -1570,6 +1641,14 @@ class ExteraWall(BasePlugin):
                     icon="msg_delete",
                     link_alias="antispam",
                     create_sub_fragment=lambda: self._antispam_page(),
+                ),
+                self._row(
+                    Text,
+                    text="Фотографии на стене" if ru else "Wall photos",
+                    subtext="Отключение отправки и лимит фото на пользователя" if ru else "Disable photo uploads and set per-user limit",
+                    icon="msg_media",
+                    link_alias="photos",
+                    create_sub_fragment=lambda: self._photos_page(),
                 ),
                 self._row(Divider),
                 self._row(Header, text="Управление" if ru else "Management"),

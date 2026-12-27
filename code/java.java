@@ -152,8 +152,8 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 public class Main {
-    public static final int VERSION_CODE = 37;
-    public static final String PLUGIN_VERSION = "1.3.13";
+    public static final int VERSION_CODE = 47;
+    public static final String PLUGIN_VERSION = "1.4.0";
     public static final int WALL_API_VERSION = 1;
     private static volatile boolean unloaded = false;
     private static volatile boolean hasWallMessages = false;
@@ -261,12 +261,24 @@ public class Main {
     private static final Set<String> resolvingHashDocs = Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
     private static volatile Boolean cachedWhitelistCooldown = null;
     private static volatile Boolean cachedAllowAnonymous = null;
+    private static volatile Boolean cachedPhotosEnabled = null;
+    private static volatile Integer cachedPhotoLimit = null;
     private static final java.util.concurrent.CopyOnWriteArrayList<WallLayout> openWalls = new java.util.concurrent.CopyOnWriteArrayList<>();
     // Documents selected in the picker, kept so the sha256 can be computed before uploading.
     private static final int REQ_PICK_WALL_PHOTO = 41993;
     private static volatile WeakReference<WallLayout> pendingPhotoPickWall = null;
+    private static final int PHOTO_BITMAP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
     private static final android.util.LruCache<String, Bitmap> photoBitmapCache =
-            new android.util.LruCache<String, Bitmap>(24);
+            new android.util.LruCache<String, Bitmap>(PHOTO_BITMAP_CACHE_MAX_BYTES) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    if (value == null || value.isRecycled()) return 1;
+                    int bytes = Build.VERSION.SDK_INT >= 19
+                            ? value.getAllocationByteCount()
+                            : value.getByteCount();
+                    return Math.max(1, bytes);
+                }
+            };
     private static final Set<String> loadingPhotoHashes = Collections.newSetFromMap(
             new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
     private static final Set<String> deletedPhotoHashes = Collections.newSetFromMap(
@@ -309,7 +321,10 @@ public class Main {
     private static Field fPeerUserId, fPeerChatId;
     private static Field fUserId, fUserFirstName, fUserUsername, fUserBot, fUserDeleted, fUserSupport;
     private static Class<?> cEntityBold, cEntityItalic, cEntityStrike, cEntityUnderline, cEntityCode, cEntitySpoiler, cEntityTextUrl, cEntityCustomEmoji, cEntityBlockquote;
-    private static Class<?> cMediaDoc, cTlDoc, cAttrSize, cAttrSticker, cAttrAnim, cTlReplyHeader, cTlReactions, cTlReactionCount, cTlReactionEmoji, cTlReactionCustomEmoji;
+    private static Class<?> cMediaDoc, cTlDoc, cAttrSize, cAttrSticker, cAttrAnim, cTlReplyHeader, cTlReactions, cTlReactionCount, cTlReactionEmoji, cTlReactionCustomEmoji, cTlMessagePeerReaction;
+    private static Field fMrFlags, fMrRecentReactions, fMprPeerId, fMprReaction, fMprDate, fMprUnread, fMprBig;
+    private static Method mPutUser;
+    private static boolean mPutUserResolved;
 
     public static void load() {
         unload();
@@ -392,6 +407,14 @@ public class Main {
             hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "updateTabs", updateTabsHook));
             hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "switchToCurrentSelectedMode", switchToCurrentSelectedModeHook));
             hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "checkLoadMoreScroll", checkLoadMoreScrollHook));
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "-$$Nest$mcheckLoadMoreScroll", checkLoadMoreScrollHook));
+            } catch (Throwable ignored) {
+            }
+            try {
+                hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "-$$Nest$mswitchToCurrentSelectedMode", switchToCurrentSelectedModeHook));
+            } catch (Throwable ignored) {
+            }
             try {
                 hooks.addAll(XposedBridge.hookAllMethods(SharedMediaLayout.class, "loadFromStart", loadFromStartHook));
             } catch (Throwable ignored) {
@@ -795,6 +818,13 @@ public class Main {
         activeProfileListView = null;
         settingsBannerBitmap = null;
         settingsBannerSynced = false;
+        photoBitmapCache.evictAll();
+        resolvedHashDocs.clear();
+        resolvedHashDocsAtMs.clear();
+        missingGifCacheMs.clear();
+        gifFailedRetryCount.clear();
+        pendingShareDocs.clear();
+        memWallCache.clear();
         layouts.clear();
         openWalls.clear();
         wallMessages.clear();
@@ -1160,6 +1190,18 @@ public class Main {
             try { cTlReactionCount = Class.forName("org.telegram.tgnet.TLRPC$TL_reactionCount"); } catch (Throwable ignored) {}
             try { cTlReactionEmoji = Class.forName("org.telegram.tgnet.TLRPC$TL_reactionEmoji"); } catch (Throwable ignored) {}
             try { cTlReactionCustomEmoji = Class.forName("org.telegram.tgnet.TLRPC$TL_reactionCustomEmoji"); } catch (Throwable ignored) {}
+            try { cTlMessagePeerReaction = Class.forName("org.telegram.tgnet.TLRPC$TL_messagePeerReaction"); } catch (Throwable ignored) {}
+            if (cTlReactions != null) {
+                fMrFlags = findField(cTlReactions, "flags");
+                fMrRecentReactions = findField(cTlReactions, "recent_reactions");
+            }
+            if (cTlMessagePeerReaction != null) {
+                fMprPeerId = findField(cTlMessagePeerReaction, "peer_id");
+                fMprReaction = findField(cTlMessagePeerReaction, "reaction");
+                fMprDate = findField(cTlMessagePeerReaction, "date");
+                fMprUnread = findField(cTlMessagePeerReaction, "unread");
+                fMprBig = findField(cTlMessagePeerReaction, "big");
+            }
 
             try { cEntityBold = Class.forName("org.telegram.tgnet.TLRPC$TL_messageEntityBold"); } catch (Throwable ignored) {}
             try { cEntityItalic = Class.forName("org.telegram.tgnet.TLRPC$TL_messageEntityItalic"); } catch (Throwable ignored) {}
@@ -1252,20 +1294,33 @@ public class Main {
                 if (fMediaPageSelectedType == null) {
                     fMediaPageSelectedType = findField(SharedMediaLayout.MediaPage.class, "selectedType");
                 }
-                if (fMediaPageSelectedType != null && param.args != null && param.args.length > 0 && param.args[0] != null) {
-                    int st = fMediaPageSelectedType.getInt(param.args[0]);
-                    if (st == TAB_ID || st < 0) {
-                        param.setResult(null);
-                        return;
+                SharedMediaLayout sml = (param.thisObject instanceof SharedMediaLayout)
+                        ? (SharedMediaLayout) param.thisObject
+                        : null;
+                if (param.args != null) {
+                    for (int i = 0; i < param.args.length; i++) {
+                        Object arg = param.args[i];
+                        if (sml == null && arg instanceof SharedMediaLayout) {
+                            sml = (SharedMediaLayout) arg;
+                        } else if (arg instanceof SharedMediaLayout.MediaPage && fMediaPageSelectedType != null) {
+                            int st = fMediaPageSelectedType.getInt(arg);
+                            if (st == TAB_ID || st < 0) {
+                                param.setResult(null);
+                                return;
+                            }
+                        }
                     }
                 }
-                SharedMediaLayout sml = (SharedMediaLayout) param.thisObject;
-                if (isOurTabActive(sml)) {
+                if (sml != null && isOurTabActive(sml)) {
                     View[] pages = getMediaPages(sml);
-                    if (pages != null && pages.length > 0 && pages[0] != null && fMediaPageSelectedType != null) {
-                        int st0 = fMediaPageSelectedType.getInt(pages[0]);
-                        if (st0 == TAB_ID || st0 < 0) {
-                            param.setResult(null);
+                    if (pages != null && fMediaPageSelectedType != null) {
+                        for (int i = 0; i < pages.length; i++) {
+                            if (pages[i] == null) continue;
+                            int st = fMediaPageSelectedType.getInt(pages[i]);
+                            if (st == TAB_ID || st < 0) {
+                                param.setResult(null);
+                                return;
+                            }
                         }
                     }
                 }
@@ -1293,19 +1348,40 @@ public class Main {
         @Override
         public void beforeHookedMethod(MethodHookParam param) {
             try {
-                SharedMediaLayout sml = (SharedMediaLayout) param.thisObject;
+                SharedMediaLayout sml = null;
+                boolean animated = false;
+                if (param.thisObject instanceof SharedMediaLayout) {
+                    sml = (SharedMediaLayout) param.thisObject;
+                    animated = param.args != null && param.args.length > 0 && Boolean.TRUE.equals(param.args[0]);
+                } else if (param.args != null && param.args.length > 0 && param.args[0] instanceof SharedMediaLayout) {
+                    sml = (SharedMediaLayout) param.args[0];
+                    animated = param.args.length > 1 && Boolean.TRUE.equals(param.args[1]);
+                }
+                if (sml == null) return;
                 View[] pages = getMediaPages(sml);
                 if (pages == null || pages.length == 0) return;
                 if (fMediaPageSelectedType == null) {
                     fMediaPageSelectedType = findField(SharedMediaLayout.MediaPage.class, "selectedType");
                 }
                 if (fMediaPageSelectedType == null) return;
-                boolean animated = param.args != null && param.args.length > 0 && Boolean.TRUE.equals(param.args[0]);
                 int a = animated ? 1 : 0;
                 if (a < pages.length && pages[a] != null) {
                     int st = fMediaPageSelectedType.getInt(pages[a]);
                     if (st == TAB_ID || st < 0) {
                         param.setResult(null);
+                        return;
+                    }
+                }
+                for (int i = 0; i < pages.length; i++) {
+                    if (pages[i] != null && fMediaPageSelectedType.getInt(pages[i]) == TAB_ID) {
+                        if (i == a || isOurTabActive(sml)) {
+                            param.setResult(null);
+                            return;
+                        }
+                        int safeType = (a < pages.length && pages[a] != null)
+                                ? fMediaPageSelectedType.getInt(pages[a]) : 0;
+                        if (safeType == TAB_ID || safeType < 0) safeType = 0;
+                        fMediaPageSelectedType.setInt(pages[i], safeType);
                     }
                 }
             } catch (Throwable ignored) {
@@ -1347,7 +1423,8 @@ public class Main {
                 });
             } else if (isOurTabActive(sml)) {
                 tabStrip.selectTabWithId(TAB_ID, 1.0f);
-                if (!hasLayout(sml)) {
+                WallLayout curWl = getLayout(sml);
+                if (curWl == null || curWl.getParent() != sml || curWl.getVisibility() != View.VISIBLE) {
                     final SharedMediaLayout targetSml = sml;
                     AndroidUtilities.runOnUIThread(new Runnable() {
                         @Override
@@ -1355,8 +1432,11 @@ public class Main {
                             onOurTabSelected(targetSml, false);
                         }
                     });
-                } else if (pa instanceof ProfileActivity) {
-                    updateProfileCounter((ProfileActivity) pa, sml);
+                } else {
+                    showWallViewNow(sml, curWl);
+                    if (pa instanceof ProfileActivity) {
+                        updateProfileCounter((ProfileActivity) pa, sml);
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -1489,8 +1569,13 @@ public class Main {
         if (strip == null || !strip.hasTab(TAB_ID) || strip.getFirstTabId() != TAB_ID
                 || !Boolean.TRUE.equals(initialSelected.get(sml))) {
             handleUpdateTabs(sml);
-        } else if (isOurTabActive(sml) && !hasLayout(sml)) {
-            onOurTabSelected(sml, false);
+        } else if (isOurTabActive(sml)) {
+            WallLayout curWl = getLayout(sml);
+            if (curWl == null || curWl.getParent() != sml || curWl.getVisibility() != View.VISIBLE) {
+                onOurTabSelected(sml, false);
+            } else {
+                showWallViewNow(sml, curWl);
+            }
         }
     }
 
@@ -1551,8 +1636,13 @@ public class Main {
                 if (strip == null || !strip.hasTab(TAB_ID) || strip.getFirstTabId() != TAB_ID
                         || !Boolean.TRUE.equals(initialSelected.get(sml))) {
                     handleUpdateTabs(sml);
-                } else if (isOurTabActive(sml) && !hasLayout(sml)) {
-                    onOurTabSelected(sml, false);
+                } else if (isOurTabActive(sml)) {
+                    WallLayout curWl = getLayout(sml);
+                    if (curWl == null || curWl.getParent() != sml || curWl.getVisibility() != View.VISIBLE) {
+                        onOurTabSelected(sml, false);
+                    } else {
+                        showWallViewNow(sml, curWl);
+                    }
                 }
             } catch (Throwable ignored) {
             }
@@ -1694,6 +1784,10 @@ public class Main {
                 if (sml.scrollSlidingTextTabStrip != null) {
                     sml.scrollSlidingTextTabStrip.selectTabWithId(TAB_ID, 1.0f);
                 }
+                WallLayout existingWl = getLayout(sml);
+                if (existingWl != null && existingWl.getParent() == sml) {
+                    showWallViewNow(sml, existingWl);
+                }
                 onOurTabSelected(sml, true);
             } else {
                 onOtherTabSelectedNow(sml);
@@ -1703,6 +1797,18 @@ public class Main {
 
         @Override
         public void onPageScrolled(float progress) {
+            SharedMediaLayout sml = smlRef.get();
+            if (sml != null && isOurTabActive(sml)) {
+                // Prevent SharedMediaLayout from swapping or un-hiding mediaPages over our Wall
+                WallLayout wl = getLayout(sml);
+                if (wl != null && wl.getParent() == sml) {
+                    if (wl.getVisibility() != View.VISIBLE) wl.setVisibility(View.VISIBLE);
+                    if (wl.getAlpha() < 0.99f) wl.setAlpha(1f);
+                    if (wl.getTranslationX() != 0f) wl.setTranslationX(0f);
+                }
+                hideMediaPages(sml);
+                return;
+            }
             if (original != null) original.onPageScrolled(progress);
         }
 
@@ -1861,12 +1967,37 @@ public class Main {
         }
     }
 
+    private static boolean hasOurDelegateInChain(Object delegate) {
+        Object cur = delegate;
+        for (int i = 0; i < 16 && cur != null; i++) {
+            if (cur instanceof DelegateWrapper) {
+                return true;
+            }
+            Object next = null;
+            try {
+                next = cur.getClass().getMethod("getOriginal").invoke(cur);
+            } catch (Throwable ignored) {}
+            if (next == null) {
+                try {
+                    Field f = cur.getClass().getDeclaredField("original");
+                    f.setAccessible(true);
+                    next = f.get(cur);
+                } catch (Throwable ignored) {}
+            }
+            if (next == cur) {
+                break;
+            }
+            cur = next;
+        }
+        return false;
+    }
+
     private static void wrapDelegateIfNeeded(ScrollSlidingTextTabStrip tabStrip, SharedMediaLayout sml) {
         try {
             if (fStripDelegate == null) fStripDelegate = findField(ScrollSlidingTextTabStrip.class, "delegate");
             ScrollSlidingTextTabStrip.ScrollSlidingTabStripDelegate current =
                     (ScrollSlidingTextTabStrip.ScrollSlidingTabStripDelegate) fStripDelegate.get(tabStrip);
-            if (current != null && !(current instanceof DelegateWrapper)) {
+            if (current != null && !hasOurDelegateInChain(current)) {
                 DelegateWrapper wrapper = new DelegateWrapper(current, sml);
                 tabStrip.setDelegate(wrapper);
                 hookDelegateClass(current.getClass());
@@ -1990,9 +2121,11 @@ public class Main {
 
     private static boolean isOurTabActive(SharedMediaLayout sml) {
         if (sml == null) return false;
+        if (sml.scrollSlidingTextTabStrip != null) {
+            return sml.scrollSlidingTextTabStrip.getCurrentTabId() == TAB_ID;
+        }
         WallLayout wl = getLayout(sml);
-        if (wl != null && wl.getVisibility() == View.VISIBLE) return true;
-        return sml.scrollSlidingTextTabStrip != null && sml.scrollSlidingTextTabStrip.getCurrentTabId() == TAB_ID;
+        return wl != null && wl.getVisibility() == View.VISIBLE;
     }
 
     private static boolean isParentListBusy(View v) {
@@ -2015,6 +2148,40 @@ public class Main {
         return true;
     }
 
+    private static void showWallViewNow(SharedMediaLayout sml, WallLayout wl) {
+        if (sml == null || wl == null) return;
+        try {
+            sml.disableScroll(true);
+            hideMediaPages(sml);
+            if (wl.getVisibility() != View.VISIBLE) {
+                wl.setVisibility(View.VISIBLE);
+            }
+            if (wl.getAlpha() < 0.99f) wl.setAlpha(1f);
+            if (wl.getTranslationX() != 0f) wl.setTranslationX(0f);
+            if (wl.getTranslationY() != 0f) wl.setTranslationY(0f);
+            // Ensure WallLayout sits above mediaPages but below scrollSlidingTextTabStrip
+            View[] pages = getMediaPages(sml);
+            int wlIdx = sml.indexOfChild(wl);
+            int maxPageIdx = -1;
+            if (pages != null) {
+                for (View p : pages) {
+                    if (p != null) {
+                        int pi = sml.indexOfChild(p);
+                        if (pi > maxPageIdx) maxPageIdx = pi;
+                    }
+                }
+            }
+            if (wlIdx >= 0 && maxPageIdx > wlIdx) {
+                wl.bringToFront();
+            }
+            if (sml.scrollSlidingTextTabStrip != null && sml.indexOfChild(wl) > sml.indexOfChild(sml.scrollSlidingTextTabStrip)) {
+                sml.scrollSlidingTextTabStrip.bringToFront();
+            }
+            wl.updateInsets(sml);
+            wl.notifyVisibilityIfChanged(true);
+        } catch (Throwable ignored) {}
+    }
+
     private static void onOurTabSelected(final SharedMediaLayout sml, final boolean scrollToMedia) {
         onOurTabSelectedInternal(sml, scrollToMedia, 0);
     }
@@ -2025,46 +2192,55 @@ public class Main {
             public void run() {
                 try {
                     if (sml == null) return;
-                    if (isParentListBusy(sml)) {
-                        if (attempt < 90) {
-                            AndroidUtilities.runOnUIThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    onOurTabSelectedInternal(sml, scrollToMedia, attempt + 1);
-                                }
-                            }, 32L);
+                    // Cancel stale queued runs if the user already switched to another tab
+                    if (attempt > 0 && !isOurTabActive(sml)) return;
+
+                    WallLayout wl = getLayout(sml);
+                    if (wl != null && wl.getParent() == sml) {
+                        showWallViewNow(sml, wl);
+                        wl.loadIfNeeded();
+                        BaseFragment pa = getProfileActivity(sml);
+                        if (pa instanceof ProfileActivity) {
+                            if (scrollToMedia) {
+                                ((ProfileActivity) pa).scrollToSharedMedia(true);
+                            }
+                            updateProfileCounter((ProfileActivity) pa, sml);
                         }
                         return;
                     }
+
+                    if (isParentListBusy(sml) && attempt < 90) {
+                        AndroidUtilities.runOnUIThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                onOurTabSelectedInternal(sml, scrollToMedia, attempt + 1);
+                            }
+                        }, 32L);
+                        return;
+                    }
+
                     sml.disableScroll(true);
                     long dialogId = getDialogId(sml);
                     int account = getAccount(sml);
                     BaseFragment pa = getProfileActivity(sml);
 
                     boolean created = false;
-                    WallLayout wl = getLayout(sml);
                     if (wl == null) {
                         wl = new WallLayout(sml.getContext(), dialogId, account, pa, sml);
                         putLayout(sml, wl);
-                        int stripIdx = sml.scrollSlidingTextTabStrip != null ? sml.indexOfChild(sml.scrollSlidingTextTabStrip) : -1;
-                        sml.addView(wl, stripIdx >= 0 ? stripIdx : -1, LayoutHelper.createFrameMatchParent());
                         created = true;
                     }
+                    if (wl.getParent() != sml) {
+                        try { AndroidUtilities.removeFromParent(wl); } catch (Throwable ignored) {}
+                        int stripIdx = sml.scrollSlidingTextTabStrip != null ? sml.indexOfChild(sml.scrollSlidingTextTabStrip) : -1;
+                        sml.addView(wl, stripIdx >= 0 ? stripIdx : -1, LayoutHelper.createFrameMatchParent());
+                    }
 
-                    hideMediaPages(sml);
                     wrapSharedMediaSearchIfNeeded(sml);
-                    boolean becameVisible = wl.getVisibility() != View.VISIBLE;
-                    if (becameVisible) {
-                        wl.setVisibility(View.VISIBLE);
-                    }
-                    wl.updateInsets(sml);
-                    if (sml.scrollSlidingTextTabStrip != null && sml.indexOfChild(wl) > sml.indexOfChild(sml.scrollSlidingTextTabStrip)) {
-                        sml.scrollSlidingTextTabStrip.bringToFront();
-                    }
+                    showWallViewNow(sml, wl);
                     if (created) {
                         dispatchWallCallback("onWallCreated", wl, pa, Long.valueOf(dialogId));
                     }
-                    wl.notifyVisibilityIfChanged(true);
 
                     if (sml.scrollSlidingTextTabStrip != null && sml.scrollSlidingTextTabStrip.getCurrentTabId() != TAB_ID) {
                         sml.scrollSlidingTextTabStrip.selectTabWithId(TAB_ID, 1.0f);
@@ -2161,8 +2337,12 @@ public class Main {
     private static void showMediaPages(SharedMediaLayout sml) {
         View[] pages = getMediaPages(sml);
         if (pages != null) {
-            for (View p : pages) {
-                if (p != null) p.setVisibility(View.VISIBLE);
+            for (int i = 0; i < pages.length; i++) {
+                View p = pages[i];
+                if (p != null) {
+                    if (i == 0 && p.getTranslationX() != 0f) p.setTranslationX(0f);
+                    p.setVisibility(View.VISIBLE);
+                }
             }
         }
     }
@@ -2276,6 +2456,38 @@ public class Main {
         Object freshDoc;
     }
 
+    private static final class MediaObserverDelegate implements NotificationCenter.NotificationCenterDelegate {
+        private final WeakReference<WallLayout> wlRef;
+
+        MediaObserverDelegate(WallLayout wl) {
+            this.wlRef = new WeakReference<>(wl);
+        }
+
+        @Override
+        public void didReceivedNotification(int id, int account, Object... args) {
+            WallLayout wl = wlRef.get();
+            if (wl == null || wl.destroyed) {
+                try {
+                    NotificationCenter nc = NotificationCenter.getInstance(account);
+                    nc.removeObserver(this, NotificationCenter.recentDocumentsDidLoad);
+                    nc.removeObserver(this, NotificationCenter.fileLoadFailed);
+                    nc.removeObserver(this, NotificationCenter.onDownloadingFilesChanged);
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+            if (id == NotificationCenter.recentDocumentsDidLoad && wl.mediaNeedsRefresh) {
+                wl.reapplyFreshDocs();
+            } else if (id == NotificationCenter.fileLoadFailed && args != null && args.length >= 2) {
+                String fname = args[0] instanceof String ? (String) args[0] : "";
+                int reason = args[1] instanceof Integer ? ((Integer) args[1]).intValue() : 0;
+                wl.handleMediaLoadFailed(fname, reason);
+            } else if (id == NotificationCenter.onDownloadingFilesChanged) {
+                wl.stripWallDownloadsFromController(false);
+            }
+        }
+    }
+
     public static final class WallLayout extends SizeNotifierFrameLayout {
         final long dialogId;
         final int account;
@@ -2288,21 +2500,9 @@ public class Main {
 
         private boolean mediaNeedsRefresh;
         private boolean mediaObserverAdded;
+        private boolean destroyed;
         private long lastMediaCacheRefreshMs;
-        private final NotificationCenter.NotificationCenterDelegate mediaObserver = new NotificationCenter.NotificationCenterDelegate() {
-            @Override
-            public void didReceivedNotification(int id, int account, Object... args) {
-                if (id == NotificationCenter.recentDocumentsDidLoad && mediaNeedsRefresh) {
-                    reapplyFreshDocs();
-                } else if (id == NotificationCenter.fileLoadFailed && args != null && args.length >= 2) {
-                    String fname = args[0] instanceof String ? (String) args[0] : "";
-                    int reason = args[1] instanceof Integer ? ((Integer) args[1]).intValue() : 0;
-                    handleMediaLoadFailed(fname, reason);
-                } else if (id == NotificationCenter.onDownloadingFilesChanged) {
-                    stripWallDownloadsFromController(false);
-                }
-            }
-        };
+        private final NotificationCenter.NotificationCenterDelegate mediaObserver = new MediaObserverDelegate(this);
 
         private final FrameLayout wallpaperBox;
         private final FrameLayout feedWrap;
@@ -2338,10 +2538,30 @@ public class Main {
         private final TextView replyBannerTitle;
         private final TextView replyBannerSub;
         private String replyQuoteText = "";
+        private long lastTapPostId = 0L;
+        private long lastTapTimeMs = 0L;
+        private Runnable pendingSingleTapRun = null;
+        private View swipeTargetView = null;
+        private WallItem swipeTargetItem = null;
+        private float swipeDownX = 0f;
+        private float swipeDownY = 0f;
+        private boolean swipeDragging = false;
+        private boolean swipeHapticDone = false;
+        private android.graphics.drawable.Drawable swipeReplyIcon = null;
+        private android.graphics.Paint swipeBgPaint = null;
         private org.telegram.ui.Cells.TextSelectionHelper.ChatListTextSelectionHelper textSelectionHelper;
         private View textSelectionOverlay;
         private View activeQuoteOverlay;
         private Runnable dismissQuoteOverlay;
+        private boolean isWallScrolling = false;
+        private boolean datePillShown = false;
+        private float datePillApproachAlpha = 1f;
+        private final Runnable hideDatePillRunnable = new Runnable() {
+            @Override
+            public void run() {
+                hideFloatingDatePill(true);
+            }
+        };
         private static final String PREVIEW_DEX_B64 =
                 "ZGV4CjAzOAA8nxHNq26Fki9+kX+eQdXaOmcnIleOVrq8CAAAcAAAAHhWNBIAAAAAAAAAABwIAAAnAAAAcAAAABIAAAAMAQAABwAAAFQBAAABAAAAqAEAAA0AAACwAQAAAQAAABgCAACEBgAAOAIAACQEAAAsBAAALwQAADUEAAA5BAAAVAQAAIsEAACgBAAAtAQAAMgEAADvBAAACwUAADoFAABbBQAAfAUAAJwFAADfBQAAEAYAAFkGAABcBgAAaAYAAHUGAAB6BgAAfgYAAJsGAACeBgAAswYAAL0GAADGBgAAzgYAANkGAADoBgAA/QYAAAkHAAAWBwAAIwcAADYHAAA/BwAASwcAAAEAAAAEAAAABQAAAAYAAAAHAAAACAAAAAkAAAAKAAAACwAAAAwAAAANAAAADgAAAA8AAAAQAAAAEQAAABIAAAAYAAAAGQAAAAMAAAADAAAA2AMAAAIAAAAEAAAA4AMAABIAAAAPAAAAAAAAABQAAAAPAAAA7AMAABMAAAAPAAAABAQAABUAAAAPAAAAHAQAABYAAAAPAAAA2AMAAAIABgAbAAAAAgAEAAAAAAACAAUAGgAAAAIABgAdAAAAAgAGAB4AAAACAAIAHwAAAAIAAgAgAAAAAgACACEAAAACAAIAIgAAAAIABgAjAAAAAgACACUAAAADAAAAJAAAAAYAAQAcAAAADQADAAAAAAACAAAAAQAAAA0AAAAAAAAAFwAAAAAAAADqBwAAAAAAABUACgALAAAAmgMAABsAAAAH9R8FCgASBggIEQAfCAwAEgIHsAfBB9MH5AIHEAACCRIAAgoTAHYLDAAAAAgMFABbvAAADgAAAAQAAwAEAAEAqwMAABUAAABUEAAAOAASAFQQAABxEAoAAwAMAyQgEQAyAAwCEgNyQAsAECMoAg0CDgAAAAQAAAAOAAEAAQATAAMAAgADAAAAtQMAAAYAAAAaAB0AcDABAAECDgADAAIAAwAAALoDAAAGAAAAGgAeAHAwAQABAg4AAQABAAAAAAC/AwAAAQAAAA4AAAABAAEAAAAAAMMDAAABAAAADgAAAAMAAQADAAAAxwMAAAcAAAAaACEAEgFwMAEAAgEOAAAAAwABAAMAAADLAwAABwAAABoAIgASAXAwAQACAQ4AAAACAAIAAAAAAM8DAAABAAAADgAAAAMAAQADAAAA1AMAAAcAAAAaACUAEgFwMAEAAgEOABcJAAAAAAAAAAAADgEWD0sAHAIAAA5M4hwgACoBAA4AKwEADgAmAA4AJQAOACcADgAoAA4AJAEADgApAA4AAQAAABAAAAADAAAABAAHABEAAAAKAAAAAQALAA4ACAAKAAkAAAAMAAAAEAAJAAAAAQAOAAgABAAAAAQAAAAQAAYAAAACAAAABQAQAAY8aW5pdD4AAUkABExMTEwAAkxaABlMYW5kcm9pZC9jb250ZW50L0NvbnRleHQ7ADVMY29tL2V4dGVyYXBsdWdpbnMvRXh0ZXJhV2FsbC9XYWxsTWVzc2FnZVByZXZpZXdWaWV3OwATTGphdmEvbGFuZy9Cb29sZWFuOwASTGphdmEvbGFuZy9PYmplY3Q7ABJMamF2YS9sYW5nL1N0cmluZzsAJUxqYXZhL2xhbmcvcmVmbGVjdC9JbnZvY2F0aW9uSGFuZGxlcjsAGkxqYXZhL2xhbmcvcmVmbGVjdC9NZXRob2Q7AC1Mb3JnL3RlbGVncmFtL21lc3Nlbmdlci9NZXNzYWdlUHJldmlld1BhcmFtczsAH0xvcmcvdGVsZWdyYW0vdGduZXQvVExSUEMkQ2hhdDsAH0xvcmcvdGVsZWdyYW0vdGduZXQvVExSUEMkVXNlcjsAHkxvcmcvdGVsZWdyYW0vdWkvQ2hhdEFjdGl2aXR5OwBBTG9yZy90ZWxlZ3JhbS91aS9Db21wb25lbnRzL01lc3NhZ2VQcmV2aWV3VmlldyRSZXNvdXJjZXNEZWxlZ2F0ZTsAL0xvcmcvdGVsZWdyYW0vdWkvQ29tcG9uZW50cy9NZXNzYWdlUHJldmlld1ZpZXc7AEdMb3JnL3RlbGVncmFtL3VpL0NvbXBvbmVudHMvYmx1cjMvQmx1cnJlZEJhY2tncm91bmREcmF3YWJsZVZpZXdGYWN0b3J5OwABVgAKVkxMTExJTElaTAALVkxMTExMTElMSVoAA1ZMWgACVloAG1dhbGxNZXNzYWdlUHJldmlld1ZpZXcuamF2YQABWgATW0xqYXZhL2xhbmcvT2JqZWN0OwAIZGlzcGF0Y2gAB2hhbmRsZXIABmludm9rZQAJb25EaXNtaXNzAA1vbkZ1bGxEaXNtaXNzABNvblF1b3RlU2VsZWN0ZWRQYXJ0AApyZW1vdmVMaW5rAAtyZW1vdmVRdW90ZQALcmVtb3ZlUmVwbHkAEXNlbGVjdEFub3RoZXJDaGF0AAd2YWx1ZU9mAAp2aWV3SW5DaGF0AJwBfn5EOHsiYmFja2VuZCI6ImRleCIsImNvbXBpbGF0aW9uLW1vZGUiOiJkZWJ1ZyIsImhhcy1jaGVja3N1bXMiOmZhbHNlLCJtaW4tYXBpIjoyNiwic2hhLTEiOiIwODRhODkxMjZhZTA1OTZjNTk5MTQzZGY1N2E2NTQ2NDZhZjI4MzEzIiwidmVyc2lvbiI6IjkuMi40LWRldiJ9AAABAggAEgCBgAS4BAECgAUCAcgFAQHkBQEBgAYBAZQGAQGoBgEByAYBAegGAQH8BgAADQAAAAAAAAABAAAAAAAAAAEAAAAnAAAAcAAAAAIAAAASAAAADAEAAAMAAAAHAAAAVAEAAAQAAAABAAAAqAEAAAUAAAANAAAAsAEAAAYAAAABAAAAGAIAAAEgAAAKAAAAOAIAAAMgAAAKAAAAmgMAAAEQAAAFAAAA2AMAAAIgAAAnAAAAJAQAAAAgAAABAAAA6gcAAAAQAAABAAAAHAgAAA==";
         private static volatile Class<?> cWallPreviewView;
@@ -2395,6 +2615,10 @@ public class Main {
 
         private boolean isAnonymous = false;
         private boolean wallAllowsAnonymous = true;
+        private boolean wallPhotosEnabled = true;
+        private int wallPhotoLimit = 0;
+        private int viewerPhotoCount = 0;
+        private ImageView wallAttachBtn;
         private boolean viewerAnonBlocked = false;
         private static volatile android.graphics.Bitmap anonAvatarBitmap;
         private static volatile boolean anonAvatarLoading;
@@ -2719,6 +2943,7 @@ public class Main {
                 }
                 sendBtn = wallEnterView.getSendButton();
                 ImageView wallAttachBtn = new ImageView(ctx);
+                this.wallAttachBtn = wallAttachBtn;
                 wallAttachBtn.setTag("exterawall_attach_btn");
                 wallAttachBtn.setScaleType(ImageView.ScaleType.CENTER);
                 int clipRes = resolveDrawable("msg_input_attach2");
@@ -3011,6 +3236,81 @@ public class Main {
                             return true;
                         }
                     }
+                    // Native Telegram-style swipe-left to reply
+                    if (!isSelectionMode() && (textSelectionHelper == null || !textSelectionHelper.isInSelectionMode())) {
+                        int act = ev.getActionMasked();
+                        if (act == MotionEvent.ACTION_DOWN) {
+                            swipeDownX = ev.getX();
+                            swipeDownY = ev.getY();
+                            swipeDragging = false;
+                            swipeHapticDone = false;
+                            swipeTargetView = null;
+                            swipeTargetItem = null;
+                            View hit = findChildViewUnder(swipeDownX, swipeDownY);
+                            if (hit instanceof WallItemRowLayout || hit instanceof WallAlbumRowView) {
+                                int pos = getChildAdapterPosition(hit);
+                                if (pos >= 0 && pos < displayItems.size()) {
+                                    WallItem wi = displayItems.get(pos);
+                                    if (wi != null && !wi.isDateHeader && !wi.isSending && wi.id > 0L) {
+                                        swipeTargetView = hit;
+                                        swipeTargetItem = wi;
+                                    }
+                                }
+                            }
+                        } else if (act == MotionEvent.ACTION_MOVE && swipeTargetView != null && swipeTargetItem != null) {
+                            float dx = ev.getX() - swipeDownX;
+                            float dy = ev.getY() - swipeDownY;
+                            if (!swipeDragging) {
+                                float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                                if (dx < -slop && Math.abs(dx) > Math.abs(dy) * 1.5f) {
+                                    swipeDragging = true;
+                                    cancelPendingSingleTap();
+                                    disallowParentIntercept(this, true);
+                                    MotionEvent cancelEv = MotionEvent.obtain(ev);
+                                    cancelEv.setAction(MotionEvent.ACTION_CANCEL);
+                                    super.dispatchTouchEvent(cancelEv);
+                                    cancelEv.recycle();
+                                } else if (Math.abs(dy) > slop && Math.abs(dy) > Math.abs(dx)) {
+                                    swipeTargetView = null;
+                                    swipeTargetItem = null;
+                                }
+                            }
+                            if (swipeDragging) {
+                                float tx = -Math.min(dp(72), Math.max(0f, -dx * 0.62f));
+                                swipeTargetView.setTranslationX(tx);
+                                if (-tx >= dp(46) && !swipeHapticDone) {
+                                    swipeHapticDone = true;
+                                    try {
+                                        swipeTargetView.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                                    } catch (Throwable ignored) {}
+                                } else if (-tx < dp(40)) {
+                                    swipeHapticDone = false;
+                                }
+                                invalidate();
+                                return true;
+                            }
+                        } else if ((act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) && swipeDragging) {
+                            final View tv = swipeTargetView;
+                            final WallItem ti = swipeTargetItem;
+                            final boolean triggerReply = (act == MotionEvent.ACTION_UP && tv != null && -tv.getTranslationX() >= dp(46));
+                            swipeDragging = false;
+                            swipeHapticDone = false;
+                            swipeTargetView = null;
+                            swipeTargetItem = null;
+                            disallowParentIntercept(this, false);
+                            if (tv != null) {
+                                tv.animate().translationX(0f).setDuration(180).setInterpolator(new DecelerateInterpolator()).start();
+                            }
+                            invalidate();
+                            if (triggerReply && ti != null) {
+                                startReplyToItem(ti);
+                            }
+                            return true;
+                        } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                            swipeTargetView = null;
+                            swipeTargetItem = null;
+                        }
+                    }
                     return super.dispatchTouchEvent(ev);
                 }
 
@@ -3033,6 +3333,40 @@ public class Main {
                         }
                     }
                     return super.drawChild(canvas, child, drawingTime);
+                }
+
+                @Override
+                public void dispatchDraw(Canvas canvas) {
+                    super.dispatchDraw(canvas);
+                    if (swipeTargetView != null) {
+                        float tx = -swipeTargetView.getTranslationX();
+                        if (tx > dp(8)) {
+                            float p = Math.min(1f, tx / dp(46));
+                            if (swipeBgPaint == null) {
+                                swipeBgPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                            }
+                            if (swipeReplyIcon == null) {
+                                int rRes = resolveAnyDrawable("menu_reply", "msg_reply");
+                                if (rRes != 0) {
+                                    android.graphics.drawable.Drawable d = getContext().getResources().getDrawable(rRes);
+                                    if (d != null) swipeReplyIcon = d.mutate();
+                                }
+                            }
+                            float cx = getWidth() - dp(24) + (1f - p) * dp(18);
+                            float cy = swipeTargetView.getTop() + swipeTargetView.getTranslationY() + swipeTargetView.getHeight() * 0.5f;
+                            float radius = dp(16) * (0.72f + 0.28f * p) * (tx >= dp(46) ? 1.12f : 1f);
+                            int bgCol = themeColor(Theme.key_chat_serviceBackground, 0x66000000);
+                            swipeBgPaint.setColor(Theme.multAlpha(bgCol, p));
+                            canvas.drawCircle(cx, cy, radius, swipeBgPaint);
+                            if (swipeReplyIcon != null) {
+                                int isz = Math.round(dp(18) * (0.75f + 0.25f * p));
+                                swipeReplyIcon.setColorFilter(new PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN));
+                                swipeReplyIcon.setAlpha(Math.round(255 * p));
+                                swipeReplyIcon.setBounds(Math.round(cx - isz / 2f), Math.round(cy - isz / 2f), Math.round(cx + isz / 2f), Math.round(cy + isz / 2f));
+                                swipeReplyIcon.draw(canvas);
+                            }
+                        }
+                    }
                 }
             };
             listView.setTag("exterawall_list");
@@ -3069,6 +3403,11 @@ public class Main {
             listView.setAdapter(adapter);
             listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
                 @Override
+                public void onScrollStateChanged(RecyclerView recyclerView, int newState) {
+                    updateDatePill();
+                }
+
+                @Override
                 public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
                     if (textSelectionHelper != null) {
                         try { textSelectionHelper.onParentScrolled(); } catch (Throwable ignored) {}
@@ -3080,6 +3419,13 @@ public class Main {
                             fetchMore();
                         }
                     }
+                }
+            });
+            listView.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override
+                public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                           int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                    updateDatePill();
                 }
             });
             listView.setOnItemClickListener(new RecyclerListView.OnItemClickListener() {
@@ -3098,11 +3444,11 @@ public class Main {
                         return;
                     }
                     if (position >= 0 && position < displayItems.size()) {
-                        WallItem item = displayItems.get(position);
+                        final WallItem item = displayItems.get(position);
                         if (item.isDateHeader) {
                             openDatePicker();
                         } else if (!item.isSending) {
-                            showPostActions(view, item);
+                            handleMessageTap(view, item);
                         }
                     }
                 }
@@ -3224,7 +3570,7 @@ public class Main {
                     openDatePicker();
                 }
             });
-            feedWrap.addView(datePill, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(8), 0, 0));
+            feedWrap.addView(datePill, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 8, 0, 0));
 
             int statusH = AndroidUtilities.statusBarHeight;
             selectionBar = new LinearLayout(ctx);
@@ -3472,6 +3818,14 @@ public class Main {
             } catch (Throwable ignored) {
             }
             stripLayoutListener = null;
+            removeCallbacks(hideDatePillRunnable);
+            isWallScrolling = false;
+            datePillShown = false;
+            if (datePill != null) {
+                datePill.animate().cancel();
+                datePill.setAlpha(0f);
+                datePill.setVisibility(GONE);
+            }
             keyboardVisible = false;
             keyboardOpeningPending = false;
             cancelActiveShiftAnim();
@@ -3494,6 +3848,7 @@ public class Main {
         }
 
         void destroyWall() {
+            destroyed = true;
             try {
                 openWalls.remove(this);
                 wallScopedRecyclerViews.remove(listView);
@@ -3532,13 +3887,17 @@ public class Main {
                     removeCallbacks(dismissQuoteOverlay);
                     dismissQuoteOverlay = null;
                 }
+                removeCallbacks(hideDatePillRunnable);
+                if (datePill != null) {
+                    datePill.animate().cancel();
+                }
                 if (anonBorderAnim != null) {
                     try { anonBorderAnim.cancel(); } catch (Throwable ignored) {}
                     anonBorderAnim = null;
                 }
                 cancelActiveShiftAnim();
                 destroyNativeEmojiPanel(false);
-                removeMediaObserver(false);
+                removeMediaObserver(false, true);
                 final WallEnterView ev = wallEnterView;
                 wallEnterView = null;
                 if (ev != null) {
@@ -3616,7 +3975,7 @@ public class Main {
         }
 
         private void addMediaObserver() {
-            if (mediaObserverAdded) return;
+            if (mediaObserverAdded || destroyed || !isAttachedToWindow()) return;
             try {
                 NotificationCenter nc = NotificationCenter.getInstance(account);
                 nc.addObserver(mediaObserver, NotificationCenter.recentDocumentsDidLoad);
@@ -3667,19 +4026,28 @@ public class Main {
         }
 
         private void removeMediaObserver() {
-            removeMediaObserver(false);
+            removeMediaObserver(false, false);
         }
 
         private void removeMediaObserver(final boolean deferDetach) {
+            removeMediaObserver(deferDetach, !deferDetach);
+        }
+
+        private void removeMediaObserver(final boolean deferDetach, final boolean destroyAnimator) {
             stripWallDownloadsFromController(true);
             final ThanosEffect thanosToRemove = wallThanosEffect;
             wallThanosEffect = null;
-            final ChatListItemAnimator animToDestroy = chatListItemAnimator;
+            final ChatListItemAnimator animToHandle = chatListItemAnimator;
             Runnable detachCleanup = new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        if (animToDestroy != null) animToDestroy.onDestroy();
+                        if (animToHandle != null) {
+                            animToHandle.endAnimations();
+                            if (destroyAnimator) {
+                                animToHandle.onDestroy();
+                            }
+                        }
                     } catch (Throwable ignored) {
                     }
                     if (thanosToRemove != null) {
@@ -3764,7 +4132,7 @@ public class Main {
         }
 
         private void ensureFreshMediaCaches() {
-            if (!mediaNeedsRefresh) return;
+            if (!mediaNeedsRefresh || destroyed || !isAttachedToWindow()) return;
             long now = SystemClock.elapsedRealtime();
             if (now - lastMediaCacheRefreshMs < 30000L) return;
             lastMediaCacheRefreshMs = now;
@@ -4419,8 +4787,8 @@ public class Main {
                 @Override
                 public void run() {
                     try {
-                        if (!listView.isComputingLayout()) {
-                            adapter.notifyDataSetChanged();
+                        if (!listView.isComputingLayout() && !displayItems.isEmpty()) {
+                            adapter.notifyItemChanged(displayItems.size());
                         }
                     } catch (Throwable ignored) {
                     }
@@ -4445,7 +4813,9 @@ public class Main {
                             @Override
                             public void run() {
                                 isLoadingMore = false;
-                                adapter.notifyDataSetChanged();
+                                if (!displayItems.isEmpty()) {
+                                    adapter.notifyItemChanged(displayItems.size());
+                                }
                             }
                         });
                     }
@@ -4825,6 +5195,141 @@ public class Main {
             }
         }
 
+        private void cancelPendingSingleTap() {
+            if (pendingSingleTapRun != null) {
+                removeCallbacks(pendingSingleTapRun);
+                pendingSingleTapRun = null;
+            }
+        }
+
+        private int resolveExteraDoubleTapAction(WallItem item) {
+            if (item == null) return 0;
+            long selfId = getClientUserId(account);
+            boolean isMine = !item.isAnonymous && selfId > 0L && item.authorId == selfId;
+            int rawSetting = 1; // default: quick reaction (matches Telegram/exteraGram)
+            try {
+                Class<?> cCfg = Class.forName("com.exteragram.messenger.ExteraConfig");
+                Method m = cCfg.getMethod(isMine ? "getDoubleTapActionOutOwner" : "getDoubleTapAction");
+                Object res = m.invoke(null);
+                if (res instanceof Integer) rawSetting = ((Integer) res).intValue();
+            } catch (Throwable ignored) {}
+            try {
+                Class<?> cDtu = Class.forName("com.exteragram.messenger.utils.chats.DoubleTapUtils");
+                Method m = cDtu.getMethod("getActionId", int.class, boolean.class);
+                Object res = m.invoke(null, Integer.valueOf(rawSetting), Boolean.valueOf(isMine));
+                if (res instanceof Integer) return ((Integer) res).intValue();
+            } catch (Throwable ignored) {}
+            return rawSetting;
+        }
+
+        private void handleMessageTap(final View anchor, final WallItem item) {
+            if (item == null || item.isSending) return;
+            final int dtAction = resolveExteraDoubleTapAction(item);
+            if (dtAction == 0) {
+                cancelPendingSingleTap();
+                lastTapPostId = 0L;
+                showPostActions(anchor, item);
+                return;
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            if (lastTapPostId == item.id && (now - lastTapTimeMs) <= 270L) {
+                cancelPendingSingleTap();
+                lastTapPostId = 0L;
+                lastTapTimeMs = 0L;
+                performDoubleTapAction(anchor, item, dtAction);
+                return;
+            }
+            lastTapPostId = item.id;
+            lastTapTimeMs = now;
+            cancelPendingSingleTap();
+            pendingSingleTapRun = new Runnable() {
+                @Override
+                public void run() {
+                    pendingSingleTapRun = null;
+                    lastTapPostId = 0L;
+                    showPostActions(anchor, item);
+                }
+            };
+            postDelayed(pendingSingleTapRun, 240L);
+        }
+
+        private void performDoubleTapAction(View anchor, WallItem item, int actionId) {
+            if (item == null) return;
+            try {
+                if (anchor != null) anchor.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+            } catch (Throwable ignored) {}
+            if (actionId == 1) { // ACTION_REACTIONS
+                if (!reactionsEnabled) {
+                    showPostActions(anchor, item);
+                    return;
+                }
+                String rx = "❤";
+                try {
+                    String defRx = org.telegram.messenger.MediaDataController.getInstance(account).getDoubleTapReaction();
+                    if (defRx != null && !defRx.trim().isEmpty()) rx = defRx.trim();
+                } catch (Throwable ignored) {}
+                reactPost(item, rx, 0L);
+            } else if (actionId == 2) { // ACTION_REPLY
+                startReplyToItem(item);
+            } else if (actionId == 3) { // ACTION_COPY
+                if (item.text != null && !item.text.trim().isEmpty()) {
+                    AndroidUtilities.addToClipboard(item.text.trim());
+                    showBulletin(parentFragment, isRu() ? "Текст скопирован" : "Text copied");
+                } else {
+                    showPostActions(anchor, item);
+                }
+            } else if (actionId == 5 && item.canEdit) { // ACTION_EDIT
+                startEditItem(item);
+            } else if (actionId == 8 && item.canDelete) { // ACTION_DELETE
+                deletePost(item.id);
+            } else {
+                showPostActions(anchor, item);
+            }
+        }
+
+        private void startReplyToItem(WallItem item) {
+            if (item == null) return;
+            editingItem = null;
+            replyToItem = item;
+            replyQuoteText = "";
+            if (wallEnterView != null) wallEnterView.setWallEditMode(false);
+            String auth = item.isAnonymous ? anonDisplayName(item) : (item.authorName != null ? item.authorName : "User");
+            replyBannerTitle.setText((isRu() ? "Ответ для " : "Reply to ") + auth);
+            String pv = item.text != null ? item.text.trim() : "";
+            if (pv.isEmpty() && item.media != null) {
+                String mt = item.media.optString("type", "");
+                if (item.albumItems != null && item.albumItems.size() > 1) pv = isRu() ? ("Альбом (" + item.albumItems.size() + " фото)") : ("Album (" + item.albumItems.size() + " photos)");
+                else if ("photo".equals(mt)) pv = isRu() ? "Фото" : "Photo";
+                else if ("sticker".equals(mt)) pv = isRu() ? "Стикер" : "Sticker";
+                else pv = "GIF";
+            }
+            replyBannerSub.setText(pv);
+            replyBanner.setVisibility(VISIBLE);
+            inputEdit.requestFocus();
+            AndroidUtilities.showKeyboard(inputEdit);
+        }
+
+        private void startEditItem(WallItem item) {
+            if (item == null || !item.canEdit) return;
+            replyToItem = null;
+            replyQuoteText = "";
+            editingItem = item;
+            if (wallEnterView != null) wallEnterView.setWallEditMode(true);
+            replyBannerTitle.setText(isRu() ? "Редактирование" : "Editing");
+            String editPreview = item.text != null ? item.text.trim() : "";
+            if (editPreview.isEmpty() && item.media != null) {
+                editPreview = "sticker".equals(item.media.optString("type", ""))
+                        ? (isRu() ? "Стикер" : "Sticker")
+                        : ("photo".equals(item.media.optString("type", "")) ? (isRu() ? "Фото" : "Photo") : "GIF");
+            }
+            replyBannerSub.setText(editPreview);
+            replyBanner.setVisibility(VISIBLE);
+            inputEdit.setText(item.text != null ? item.text : "");
+            inputEdit.setSelection(inputEdit.getText().length());
+            inputEdit.requestFocus();
+            AndroidUtilities.showKeyboard(inputEdit);
+        }
+
         private void clearReplyOrEdit() {
             replyToItem = null;
             replyQuoteText = "";
@@ -5111,6 +5616,16 @@ public class Main {
                 if (json.has("allow_anonymous")) {
                     wallAllowsAnonymous = json.optBoolean("allow_anonymous", true);
                 }
+                if (json.has("photos_enabled")) {
+                    wallPhotosEnabled = json.optBoolean("photos_enabled", true);
+                }
+                if (json.has("photo_limit_per_user")) {
+                    wallPhotoLimit = Math.max(0, Math.min(1000, json.optInt("photo_limit_per_user", 0)));
+                }
+                if (json.has("viewer_photo_count")) {
+                    viewerPhotoCount = Math.max(0, json.optInt("viewer_photo_count", 0));
+                }
+                updateAttachButtonState();
                 boolean isSelf = (dialogId == getClientUserId());
                 if (json.has("is_anon_blocked")) {
                     viewerAnonBlocked = !isSelf && json.optBoolean("is_anon_blocked", false);
@@ -5165,11 +5680,14 @@ public class Main {
             }
 
             final int addedCount = added;
+            final int oldDispSize = displayItems.size();
             if (!append && animateNextPost && !items.isEmpty()) {
                 animatePostId = items.get(0).id;
                 animateNextPost = false;
             }
             rebuildDisplayItems();
+            final int newDispSize = displayItems.size();
+            final int dispInserted = newDispSize - oldDispSize;
             emptyView.setVisibility(items.isEmpty() ? VISIBLE : GONE);
             ensureFreshMediaCaches();
             listView.post(new Runnable() {
@@ -5180,11 +5698,22 @@ public class Main {
                             listView.postDelayed(this, 32);
                             return;
                         }
-                        adapter.notifyDataSetChanged();
-                        if (!append && !displayItems.isEmpty() && (!scrolledInitial || scrollToBottomNext)) {
-                            scrolledInitial = true;
-                            scrollToBottomNext = false;
-                            listView.scrollToPosition(0);
+                        if (append && oldDispSize > 0) {
+                            // Never call notifyDataSetChanged() on append: it resets the outer
+                            // ProfileActivity / SharedMediaLayout scroll anchor and jumps to top.
+                            if (dispInserted > 0) {
+                                adapter.notifyItemRangeInserted(oldDispSize, dispInserted);
+                            }
+                            if (!wallSearchActive && newDispSize > 0) {
+                                adapter.notifyItemChanged(newDispSize);
+                            }
+                        } else {
+                            adapter.notifyDataSetChanged();
+                            if (!append && !displayItems.isEmpty() && (!scrolledInitial || scrollToBottomNext)) {
+                                scrolledInitial = true;
+                                scrollToBottomNext = false;
+                                listView.scrollToPosition(0);
+                            }
                         }
                         updateDatePill();
                     } catch (Throwable ignored) {
@@ -5574,6 +6103,16 @@ public class Main {
                 wallAllowsAnonymous = false;
                 enforceAnonymousModeState();
                 msg = isRu() ? "🔒 На этой стене отключены анонимные посты" : "🔒 Anonymous posts are disabled on this wall";
+            } else if ("photos_disabled".equals(err)) {
+                wallPhotosEnabled = false;
+                updateAttachButtonState();
+                msg = isRu() ? "📷 Владелец стены отключил отправку фото" : "📷 The wall owner disabled photo uploads";
+            } else if ("photo_limit".equals(err)) {
+                msg = wallPhotoLimit > 0
+                        ? (isRu()
+                            ? ("📷 Достигнут лимит фото на этой стене (" + viewerPhotoCount + "/" + wallPhotoLimit + ")")
+                            : ("📷 Photo limit reached on this wall (" + viewerPhotoCount + "/" + wallPhotoLimit + ")"))
+                        : (isRu() ? "📷 Достигнут лимит фото на этой стене" : "📷 Photo limit reached on this wall");
             } else if ("wall_closed".equals(err)) {
                 msg = isRu() ? "Владелец закрыл стену: писать нельзя" : "This wall is closed for writing";
             } else if ("contacts_only".equals(err)) {
@@ -5896,6 +6435,10 @@ public class Main {
                                 if (finalCreated != null) {
                                     WallItem wi = parseWallItem(finalCreated);
                                     if (wi != null) {
+                                        if (wi.media != null && "photo".equals(wi.media.optString("type", ""))) {
+                                            viewerPhotoCount++;
+                                            updateAttachButtonState();
+                                        }
                                         wi.stableId = pending.stableId;
                                         if (wi.freshDoc == null && pending.freshDoc != null) {
                                             wi.freshDoc = pending.freshDoc;
@@ -5998,12 +6541,27 @@ public class Main {
 
         private static boolean reactionsVisualEqual(List<ReactionItem> a, List<ReactionItem> b) {
             if (a.size() != b.size()) return false;
+            int totalA = 0, totalB = 0;
+            for (int i = 0; i < a.size(); i++) totalA += Math.max(0, a.get(i).count);
+            for (int i = 0; i < b.size(); i++) totalB += Math.max(0, b.get(i).count);
             for (int i = 0; i < a.size(); i++) {
                 ReactionItem ra = a.get(i);
                 ReactionItem rb = b.get(i);
                 if (ra.count != rb.count || ra.chosen != rb.chosen) return false;
                 if (ra.documentId != rb.documentId) return false;
                 if (!sameReactionEmoji(ra.emoji, rb.emoji)) return false;
+                if (totalA <= 3 && totalB <= 3) {
+                    int n = Math.min(3, Math.max(ra.users.size(), rb.users.size()));
+                    if (ra.users.size() != rb.users.size() && (ra.users.size() < 3 || rb.users.size() < 3)) {
+                        return false;
+                    }
+                    for (int k = 0; k < n && k < ra.users.size() && k < rb.users.size(); k++) {
+                        if (ra.users.get(k).id != rb.users.get(k).id
+                                || ra.users.get(k).isAnonymous != rb.users.get(k).isAnonymous) {
+                            return false;
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -6094,6 +6652,10 @@ public class Main {
             final int pos = foundPos;
             WallItem di = displayItems.get(pos);
             RecyclerView.ViewHolder vh = listView.findViewHolderForAdapterPosition(pos);
+            if (vh != null && vh.itemView instanceof WallAlbumRowView) {
+                ((WallAlbumRowView) vh.itemView).updateReactions(di);
+                return;
+            }
             if (vh != null && vh.itemView instanceof WallItemRowLayout) {
                 ChatMessageCell foundCell = ((WallItemRowLayout) vh.itemView).getMessageCell();
                 if (foundCell != null && di.msgObj != null) {
@@ -6322,9 +6884,36 @@ public class Main {
                     break;
                 }
             }
+            final ReactorUser selfRu = new ReactorUser();
+            selfRu.id = reactAnon ? 0L : selfId;
+            selfRu.isAnonymous = reactAnon;
+            if (reactAnon) {
+                selfRu.name = isRu() ? "Аноним" : "Anonymous";
+                selfRu.username = "";
+            } else {
+                String fn = "";
+                try {
+                    TLObject me = UserConfig.getInstance(account).getCurrentUser();
+                    if (me != null) {
+                        Field fFn = findField(me.getClass(), "first_name");
+                        if (fFn != null && fFn.get(me) != null) fn = fFn.get(me).toString().trim();
+                        Field fUn = findField(me.getClass(), "username");
+                        if (fUn != null && fUn.get(me) != null) selfRu.username = fUn.get(me).toString();
+                    }
+                } catch (Throwable ignored) {}
+                selfRu.name = !fn.isEmpty() ? fn : "User";
+            }
+
             if (wasChosen) {
                 targetExisting.chosen = false;
                 targetExisting.count--;
+                for (int ui = targetExisting.users.size() - 1; ui >= 0; ui--) {
+                    ReactorUser u = targetExisting.users.get(ui);
+                    if (u != null && ((!u.isAnonymous && u.id == selfId) || (reactAnon && u.isAnonymous))) {
+                        targetExisting.users.remove(ui);
+                        break;
+                    }
+                }
                 if (targetExisting.count <= 0) {
                     item.reactions.remove(targetExisting);
                 }
@@ -6334,6 +6923,13 @@ public class Main {
                     if (r.chosen) {
                         r.chosen = false;
                         r.count--;
+                        for (int ui = r.users.size() - 1; ui >= 0; ui--) {
+                            ReactorUser u = r.users.get(ui);
+                            if (u != null && ((!u.isAnonymous && u.id == selfId) || (reactAnon && u.isAnonymous))) {
+                                r.users.remove(ui);
+                                break;
+                            }
+                        }
                         if (r.count <= 0) {
                             item.reactions.remove(i);
                         }
@@ -6342,12 +6938,14 @@ public class Main {
                 if (targetExisting != null && item.reactions.contains(targetExisting)) {
                     targetExisting.chosen = true;
                     targetExisting.count++;
+                    targetExisting.users.add(0, selfRu);
                 } else {
                     ReactionItem added = new ReactionItem();
                     added.emoji = sendEmoji;
                     added.documentId = documentId;
                     added.count = 1;
                     added.chosen = true;
+                    added.users.add(selfRu);
                     item.reactions.add(added);
                 }
             }
@@ -7170,6 +7768,12 @@ public class Main {
             if (listView != null && chatListItemAnimator != null && listView.getItemAnimator() != chatListItemAnimator) {
                 listView.setItemAnimator(chatListItemAnimator);
             }
+            if (chatListItemAnimator != null && chatListItemAnimator.isRunning()) {
+                try {
+                    chatListItemAnimator.endAnimations();
+                } catch (Throwable ignored) {
+                }
+            }
             WallItem targetDisp = displayItems.get(dispPos);
             boolean targetHasMedia = targetDisp != null && (targetDisp.media != null || (targetDisp.albumItems != null && !targetDisp.albumItems.isEmpty()));
             int oldDispCount = displayItems.size();
@@ -7683,46 +8287,167 @@ public class Main {
             }
         }
 
+        private void hideFloatingDatePill(boolean animated) {
+            if (datePill == null) return;
+            datePillShown = false;
+            datePill.animate().cancel();
+            if (!animated) {
+                datePill.setAlpha(0f);
+                datePill.setVisibility(GONE);
+                return;
+            }
+            if (datePill.getVisibility() != VISIBLE || datePill.getAlpha() <= 0.01f) {
+                datePill.setAlpha(0f);
+                datePill.setVisibility(GONE);
+                return;
+            }
+            datePill.animate()
+                    .alpha(0f)
+                    .setDuration(150L)
+                    .withEndAction(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!datePillShown && datePill != null) {
+                                datePill.setVisibility(GONE);
+                            }
+                        }
+                    })
+                    .start();
+        }
+
         private void updateDatePill() {
-            if (displayItems.isEmpty()) {
-                if (datePill.getVisibility() != GONE) {
-                    datePill.setVisibility(GONE);
-                }
+            if (displayItems.isEmpty() || listView == null || datePill == null) {
+                removeCallbacks(hideDatePillRunnable);
+                hideFloatingDatePill(false);
+                if (datePill != null) datePill.setTranslationY(0f);
                 lastDateText = "";
                 return;
             }
-            RecyclerView.LayoutManager lm = listView.getLayoutManager();
-            int pos = 0;
-            if (lm instanceof LinearLayoutManager) {
-                int first = ((LinearLayoutManager) lm).findFirstVisibleItemPosition();
-                if (first >= 0 && first < displayItems.size()) {
-                    pos = first;
+
+            final int pillTop = datePill.getTop() > 0 ? datePill.getTop() : dp(8);
+            final int pillH = datePill.getHeight() > 0 ? datePill.getHeight() : dp(28);
+            final int fadeEnd = pillTop + pillH + dp(6);
+            final int fadeStart = fadeEnd + dp(32);
+            final int childCount = listView.getChildCount();
+
+            int topPos = -1;
+            int topHeaderInnerTop = Integer.MAX_VALUE;
+            boolean topIsHeader = false;
+            int firstHeaderInnerTop = Integer.MAX_VALUE;
+            boolean hasFirstHeaderVisible = false;
+
+            // 1. Reset alpha on visible in-list date headers and detect the topmost item
+            for (int i = 0; i < childCount; i++) {
+                View child = listView.getChildAt(i);
+                if (child == null) continue;
+                int p = listView.getChildAdapterPosition(child);
+                if (p < 0 || p >= displayItems.size()) continue;
+                WallItem wi = displayItems.get(p);
+                int innerTop = Math.round(child.getY());
+                if (wi != null && wi.isDateHeader && child instanceof FrameLayout) {
+                    FrameLayout wrap = (FrameLayout) child;
+                    if (wrap.getChildCount() > 0 && wrap.getChildAt(0) instanceof TextView) {
+                        TextView htv = (TextView) wrap.getChildAt(0);
+                        htv.setAlpha(1f);
+                        innerTop = Math.round(child.getY()) + htv.getTop();
+                        if (p == 0) {
+                            hasFirstHeaderVisible = true;
+                            firstHeaderInnerTop = innerTop;
+                        }
+                    }
+                }
+                if (topPos < 0 && Math.round(child.getY()) + child.getHeight() > pillTop) {
+                    topPos = p;
+                    if (wi != null && wi.isDateHeader) {
+                        topIsHeader = true;
+                        topHeaderInnerTop = innerTop;
+                    }
                 }
             }
-            if (pos == 0 && displayItems.get(0).isDateHeader && listView.getChildCount() > 0) {
-                View firstChild = listView.getChildAt(0);
-                if (firstChild != null && firstChild.getTop() >= dp(4)) {
-                    if (datePill.getVisibility() != GONE) {
-                        datePill.setVisibility(GONE);
+
+            if (topPos < 0) {
+                RecyclerView.LayoutManager lm = listView.getLayoutManager();
+                if (lm instanceof LinearLayoutManager) {
+                    int first = ((LinearLayoutManager) lm).findFirstVisibleItemPosition();
+                    if (first >= 0 && first < displayItems.size()) {
+                        topPos = first;
                     }
+                }
+            }
+            if (topPos < 0) topPos = 0;
+
+            if (datePill.getTranslationY() != 0f) {
+                datePill.setTranslationY(0f);
+            }
+
+            // 2. Before the first date header reaches pillTop, keep only the in-list header visible.
+            if (topPos == 0 && displayItems.get(0).isDateHeader && hasFirstHeaderVisible && firstHeaderInnerTop > pillTop) {
+                removeCallbacks(hideDatePillRunnable);
+                hideFloatingDatePill(false);
+                return;
+            }
+
+            // 3. Switch the active section date at the EXACT pixel the header's inner pill
+            //    reaches pillTop (not 8dp earlier when the outer padding crosses pillTop).
+            int sectionPos = topPos;
+            if (topIsHeader && topHeaderInnerTop > pillTop) {
+                if (topPos == 0) {
+                    removeCallbacks(hideDatePillRunnable);
+                    hideFloatingDatePill(false);
                     return;
                 }
+                sectionPos = topPos - 1;
             }
-            long ts = displayItems.get(pos).createdAt;
+
+            long ts = displayItems.get(sectionPos).createdAt;
             if (ts <= 0) {
-                if (datePill.getVisibility() != GONE) {
-                    datePill.setVisibility(GONE);
-                }
+                removeCallbacks(hideDatePillRunnable);
+                hideFloatingDatePill(false);
                 lastDateText = "";
                 return;
             }
+
             String text = LocaleController.formatDateChat(ts);
-            if (text != null && !text.equals(lastDateText)) {
+            if (text == null) text = "";
+            if (!text.equals(lastDateText)) {
                 lastDateText = text;
                 datePill.setText(text);
             }
-            if (datePill.getVisibility() != VISIBLE) {
-                datePill.setVisibility(VISIBLE);
+
+            // 4. Hide the in-list duplicate of the active section once it reaches pillTop.
+            //    Smoothly dissolve the floating pill BEFORE a different date header reaches it.
+            float pillAlpha = 1f;
+            for (int i = 0; i < childCount; i++) {
+                View child = listView.getChildAt(i);
+                if (child == null) continue;
+                int p = listView.getChildAdapterPosition(child);
+                if (p < 0 || p >= displayItems.size()) continue;
+                WallItem wi = displayItems.get(p);
+                if (wi == null || !wi.isDateHeader || !(child instanceof FrameLayout)) continue;
+                FrameLayout wrap = (FrameLayout) child;
+                if (wrap.getChildCount() == 0 || !(wrap.getChildAt(0) instanceof TextView)) continue;
+                TextView htv = (TextView) wrap.getChildAt(0);
+                int innerTop = Math.round(child.getY()) + htv.getTop();
+                String hText = LocaleController.formatDateChat(wi.createdAt);
+                if (hText == null) hText = "";
+
+                if (hText.equals(text) && innerTop <= pillTop) {
+                    htv.setAlpha(0f);
+                } else if (!hText.equals(text) && innerTop > pillTop && innerTop < fadeStart) {
+                    float a = (innerTop - fadeEnd) / (float) (fadeStart - fadeEnd);
+                    if (a < 0f) a = 0f;
+                    if (a > 1f) a = 1f;
+                    if (a < pillAlpha) pillAlpha = a;
+                }
+            }
+
+            removeCallbacks(hideDatePillRunnable);
+            datePill.animate().cancel();
+            datePillShown = pillAlpha > 0.01f;
+            datePill.setAlpha(pillAlpha);
+            int wantVis = datePillShown ? VISIBLE : GONE;
+            if (datePill.getVisibility() != wantVis) {
+                datePill.setVisibility(wantVis);
             }
         }
 
@@ -8492,6 +9217,22 @@ public class Main {
         void applyAnonymousPolicy(boolean enabled) {
             wallAllowsAnonymous = enabled;
             enforceAnonymousModeState();
+        }
+
+        void applyPhotosPolicy(boolean enabled, int limit) {
+            wallPhotosEnabled = enabled;
+            wallPhotoLimit = Math.max(0, Math.min(1000, limit));
+            updateAttachButtonState();
+        }
+
+        private void updateAttachButtonState() {
+            if (wallAttachBtn == null) return;
+            boolean isSelf = (dialogId == getClientUserId(account));
+            boolean allowed = isSelf || wallPhotosEnabled;
+            if (allowed && !isSelf && wallPhotoLimit > 0 && viewerPhotoCount >= wallPhotoLimit) {
+                allowed = false;
+            }
+            wallAttachBtn.setAlpha(allowed ? 1f : 0.38f);
         }
 
         private void showSenderSwitchMenu() {
@@ -9879,7 +10620,7 @@ public class Main {
                         String sha = wi.media.optString("sha256", "").trim().toLowerCase(Locale.US);
                         File f = getWallPhotoCacheFile(sha, deletedPhotoHashes.contains(sha));
                         if (f != null && f.exists() && f.length() > 16L) {
-                            Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath());
+                            Bitmap bm = decodeSafeBitmap(f, 1280);
                             if (bm != null) {
                                 showPhotoViewerDialog(bm);
                                 return;
@@ -10211,12 +10952,15 @@ public class Main {
                         FrameLayout wrap = (FrameLayout) holder.itemView;
                         if (wrap.getChildCount() > 0 && wrap.getChildAt(0) instanceof TextView) {
                             TextView dtv = (TextView) wrap.getChildAt(0);
+                            dtv.setAlpha(1f);
                             dtv.setText(item.dateTitle != null ? item.dateTitle : "");
                             int pBg = customPillBgColor != null ? customPillBgColor.intValue() : wallColor(Theme.key_chat_serviceBackground, 0x66000000);
                             int pTxt = customPillTextColor != null ? customPillTextColor.intValue() : wallColor(Theme.key_chat_serviceText, Color.WHITE);
                             dtv.setTextColor(pTxt);
                             if (dtv.getBackground() instanceof GradientDrawable) {
-                                ((GradientDrawable) dtv.getBackground()).setColor(pBg);
+                                GradientDrawable bg = (GradientDrawable) dtv.getBackground();
+                                bg.setColor(pBg);
+                                bg.setStroke(Math.max(1, dp(1)), M3Palette.resolve(wrap.getContext()).outlineVariant);
                             }
                         }
                         return;
@@ -10300,6 +11044,24 @@ public class Main {
 
         private void openPhotoPicker() {
             if (!requireAuth(parentFragment, account)) return;
+            boolean isSelf = (dialogId == getClientUserId(account));
+            if (!isSelf) {
+                if (!wallPhotosEnabled) {
+                    showBulletin(parentFragment, isRu()
+                            ? "📷 Владелец стены отключил отправку фото"
+                            : "📷 The wall owner disabled photo uploads");
+                    return;
+                }
+                if (wallPhotoLimit > 0 && viewerPhotoCount >= wallPhotoLimit) {
+                    showBulletin(parentFragment, isRu()
+                            ? ("📷 Достигнут лимит фото на этой стене (" + viewerPhotoCount + "/" + wallPhotoLimit + ")")
+                            : ("📷 Photo limit reached on this wall (" + viewerPhotoCount + "/" + wallPhotoLimit + ")"));
+                    return;
+                }
+            }
+            final int maxSelectable = (!isSelf && wallPhotoLimit > 0)
+                    ? Math.max(1, Math.min(10, wallPhotoLimit - viewerPhotoCount))
+                    : 10;
             Context act = parentFragment != null && parentFragment.getParentActivity() != null
                     ? parentFragment.getParentActivity()
                     : (LaunchActivity.instance != null ? LaunchActivity.instance : getContext());
@@ -10390,7 +11152,7 @@ public class Main {
                                                             if (e != null) orderedEntries.add(e);
                                                         }
                                                     }
-                                                    for (int ei = 0; ei < orderedEntries.size() && pickedUris.size() < 10; ei++) {
+                                                    for (int ei = 0; ei < orderedEntries.size() && pickedUris.size() < maxSelectable; ei++) {
                                                         Object entry = orderedEntries.get(ei);
                                                         String path = "";
                                                         try {
@@ -10483,7 +11245,7 @@ public class Main {
                     }
                     try {
                         cAlert.getMethod("setMaxSelectedPhotos", int.class, boolean.class)
-                                .invoke(alert, Integer.valueOf(10), Boolean.TRUE);
+                                .invoke(alert, Integer.valueOf(maxSelectable), Boolean.TRUE);
                     } catch (Throwable ignored) {}
                     try {
                         cAlert.getMethod("enableDefaultMode").invoke(alert);
@@ -11141,6 +11903,8 @@ public class Main {
                             @Override
                             public void run() {
                                 if (!newItems.isEmpty()) {
+                                    viewerPhotoCount += newItems.size();
+                                    updateAttachButtonState();
                                     // items is newest-first; insert in reverse so group_index 0 ends up first
                                     for (int pi = newItems.size() - 1; pi >= 0; pi--) {
                                         items.add(0, newItems.get(pi));
@@ -11452,8 +12216,11 @@ public class Main {
             private final TextView overlayTimeTv;
             private final TextView captionTv;
             private final TextView bottomTimeTv;
+            private final View reactionsView;
+            private org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble reactionsLayout;
             private WallItem boundItem;
             private String lastMosaicKey = "";
+            private int lastMaxGridW = 0;
             private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
 
             WallAlbumRowView(Context ctx) {
@@ -11509,6 +12276,90 @@ public class Main {
                 bottomTimeTv.setGravity(Gravity.RIGHT);
                 bottomTimeTv.setPadding(dp(7), dp(2), dp(7), dp(2));
                 bubble.addView(bottomTimeTv, LayoutHelper.createLinear(-1, -2));
+
+                reactionsView = new View(ctx) {
+                    @Override
+                    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                        if (reactionsLayout == null || reactionsLayout.isEmpty) {
+                            setMeasuredDimension(0, 0);
+                            return;
+                        }
+                        int maxW = lastMaxGridW > 0 ? lastMaxGridW : dp(260);
+                        reactionsLayout.measure(maxW, Gravity.LEFT);
+                        int w = Math.max(reactionsLayout.width, dp(40));
+                        int h = Math.max(reactionsLayout.height, dp(28));
+                        setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec));
+                    }
+
+                    @Override
+                    protected void onDraw(Canvas canvas) {
+                        if (reactionsLayout != null && !reactionsLayout.isEmpty) {
+                            reactionsLayout.x = 0;
+                            reactionsLayout.y = 0;
+                            reactionsLayout.draw(canvas, 1f, null);
+                        }
+                    }
+
+                    @Override
+                    protected void onAttachedToWindow() {
+                        super.onAttachedToWindow();
+                        if (reactionsLayout != null) {
+                            try { reactionsLayout.onAttachToWindow(); } catch (Throwable ignored) {}
+                        }
+                    }
+
+                    @Override
+                    protected void onDetachedFromWindow() {
+                        super.onDetachedFromWindow();
+                        if (reactionsLayout != null) {
+                            try { reactionsLayout.onDetachFromWindow(); } catch (Throwable ignored) {}
+                        }
+                    }
+                };
+                try {
+                    reactionsLayout = new org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble(reactionsView);
+                } catch (Throwable ignored) {
+                    reactionsLayout = null;
+                }
+                reactionsView.setVisibility(GONE);
+                reactionsView.setOnClickListener(new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (boundItem != null && !boundItem.reactions.isEmpty()) {
+                            showPostActions(bubble, boundItem);
+                        }
+                    }
+                });
+                LinearLayout.LayoutParams rvLp = LayoutHelper.createLinear(-2, -2);
+                rvLp.leftMargin = dp(4);
+                rvLp.rightMargin = dp(4);
+                rvLp.topMargin = dp(4);
+                rvLp.bottomMargin = dp(2);
+                bubble.addView(reactionsView, rvLp);
+            }
+
+            void updateReactions(final WallItem item) {
+                if (reactionsLayout == null) return;
+                if (item == null || !reactionsEnabled || item.reactions == null || item.reactions.isEmpty()) {
+                    try { reactionsLayout.setMessage(null, false, false, effectiveCellProvider()); } catch (Throwable ignored) {}
+                    reactionsView.setVisibility(GONE);
+                    return;
+                }
+                try {
+                    if (item.msgObj == null) {
+                        item.msgObj = buildMessageObject(item, dialogId, account);
+                    }
+                    if (item.msgObj != null) {
+                        reactionsLayout.setMessage(item.msgObj, false, false, effectiveCellProvider());
+                        if (!reactionsLayout.isEmpty) {
+                            reactionsView.setVisibility(VISIBLE);
+                            reactionsView.requestLayout();
+                            reactionsView.invalidate();
+                            return;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                reactionsView.setVisibility(GONE);
             }
 
             void bind(final WallItem item) {
@@ -11560,6 +12411,8 @@ public class Main {
                 final List<WallItem> photos = item.albumItems;
                 int screenW = getResources().getDisplayMetrics().widthPixels;
                 int maxGridW = Math.max(dp(200), Math.min(dp(292), screenW - dp(104)));
+                lastMaxGridW = maxGridW;
+                updateReactions(item);
                 StringBuilder keySb = new StringBuilder();
                 keySb.append(item.id).append(':').append(maxGridW).append(':').append(hasCap ? '1' : '0').append(':').append(photos.size());
                 for (int i = 0; i < photos.size(); i++) {
@@ -11654,7 +12507,7 @@ public class Main {
                 OnClickListener menuClick = new OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        showPostActions(bubble, item);
+                        handleMessageTap(bubble, item);
                     }
                 };
                 OnLongClickListener menuLong = new OnLongClickListener() {
@@ -13621,6 +14474,46 @@ public class Main {
         return emoji;
     }
 
+    private static void ensureReactorUserCached(int account, long uid, String name, String username) {
+        if (uid <= 0L || cTlUser == null || fUserId == null || fUserFirstName == null) return;
+        try {
+            MessagesController mc = MessagesController.getInstance(account);
+            if (mc == null) return;
+            TLObject existing = mc.getUser(Long.valueOf(uid));
+            if (existing != null) {
+                boolean isDel = false;
+                try {
+                    if (fUserDeleted != null && fUserDeleted.getBoolean(existing)) isDel = true;
+                } catch (Throwable ignored) {}
+                if (!isDel) return;
+            }
+            Object syntheticUser = cTlUser.getDeclaredConstructor().newInstance();
+            fUserId.setLong(syntheticUser, uid);
+            String safeName = (name != null && !name.trim().isEmpty()) ? name.trim() : "User";
+            fUserFirstName.set(syntheticUser, safeName);
+            if (fUserUsername != null) {
+                fUserUsername.set(syntheticUser, username != null ? username : "");
+            }
+            if (fUserDeleted != null) {
+                try { fUserDeleted.setBoolean(syntheticUser, false); } catch (Throwable ignored) {}
+            }
+            if (!mPutUserResolved) {
+                mPutUserResolved = true;
+                for (Method m : MessagesController.class.getMethods()) {
+                    if ("putUser".equals(m.getName()) && m.getParameterTypes().length == 2
+                            && m.getParameterTypes()[1] == boolean.class) {
+                        mPutUser = m;
+                        break;
+                    }
+                }
+            }
+            if (mPutUser != null) {
+                mPutUser.invoke(mc, syntheticUser, Boolean.TRUE);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static Object buildTlMessageReactions(List<ReactionItem> reactions, int account) {
         if (reactions == null || reactions.isEmpty()
                 || cTlReactions == null || cTlReactionCount == null || cTlReactionEmoji == null) {
@@ -13643,6 +14536,16 @@ public class Main {
                 results = new ArrayList<>();
                 fResults.set(mr, results);
             }
+
+            ArrayList<Object> recentList = null;
+            int totalCount = 0;
+            for (ReactionItem ri : reactions) {
+                if (ri != null && ri.count > 0) totalCount += ri.count;
+            }
+            boolean wantAvatars = totalCount <= 3
+                    && cTlMessagePeerReaction != null && cTlPeerUser != null && fPeerUserId != null;
+            int anonIdx = 0;
+            int nowSec = (int) (System.currentTimeMillis() / 1000L);
 
             Field fRcFlags = findField(cTlReactionCount, "flags");
             Field fRcReaction = findField(cTlReactionCount, "reaction");
@@ -13671,6 +14574,40 @@ public class Main {
                 if (fRcChosenOrder != null) fRcChosenOrder.setInt(rc, ri.chosen ? 1 : 0);
                 if (fRcFlags != null) fRcFlags.setInt(rc, ri.chosen ? 1 : 0);
                 results.add(rc);
+
+                // Populate recent_reactions so native ChatMessageCell / ReactionsLayoutInBubble
+                // draws up to 3 overlapping mini-avatars in group style (and count at 4+).
+                if (wantAvatars && ri.users != null && !ri.users.isEmpty()) {
+                    for (int ui = 0; ui < ri.users.size() && ui < 3; ui++) {
+                        ReactorUser ru = ri.users.get(ui);
+                        if (ru == null) continue;
+                        long reactorUid;
+                        if (ru.isAnonymous || ru.id <= 0L) {
+                            reactorUid = ANON_AUTHOR_ID + 1000L + (anonIdx++);
+                        } else {
+                            reactorUid = ru.id;
+                        }
+                        ensureReactorUserCached(account, reactorUid, ru.name, ru.username);
+                        Object mpr = cTlMessagePeerReaction.getDeclaredConstructor().newInstance();
+                        Object peer = cTlPeerUser.getDeclaredConstructor().newInstance();
+                        fPeerUserId.setLong(peer, reactorUid);
+                        if (fMprPeerId != null) fMprPeerId.set(mpr, peer);
+                        if (fMprReaction != null) fMprReaction.set(mpr, re);
+                        if (fMprDate != null) fMprDate.setInt(mpr, nowSec);
+                        if (fMprUnread != null) fMprUnread.setBoolean(mpr, false);
+                        if (fMprBig != null) fMprBig.setBoolean(mpr, false);
+                        if (recentList == null) recentList = new ArrayList<>();
+                        recentList.add(mpr);
+                    }
+                }
+            }
+            if (recentList != null && !recentList.isEmpty() && fMrRecentReactions != null) {
+                fMrRecentReactions.set(mr, recentList);
+            }
+            if (fMrFlags != null) {
+                int mrFlags = 4; // can_see_list
+                if (recentList != null && !recentList.isEmpty()) mrFlags |= 2;
+                fMrFlags.setInt(mr, mrFlags);
             }
             return results.isEmpty() ? null : mr;
         } catch (Throwable t) {
@@ -13800,13 +14737,30 @@ public class Main {
             TLObject cachedUser = (!item.isAnonymous && effectiveAuthorId > 0)
                     ? MessagesController.getInstance(account).getUser(Long.valueOf(effectiveAuthorId))
                     : null;
+            boolean needCustomSenderName = item.isAnonymous || cachedUser == null;
             if (cachedUser != null) {
+                try {
+                    if (fUserDeleted != null && fUserDeleted.getBoolean(cachedUser)) {
+                        needCustomSenderName = true;
+                    } else {
+                        Object fn = fUserFirstName != null ? fUserFirstName.get(cachedUser) : null;
+                        if (fn == null || fn.toString().trim().isEmpty()) {
+                            needCustomSenderName = true;
+                        }
+                    }
+                } catch (Throwable ignored) {}
                 users.put(Long.valueOf(effectiveAuthorId), cachedUser);
             } else {
                 Object syntheticUser = cTlUser.getDeclaredConstructor().newInstance();
                 fUserId.setLong(syntheticUser, effectiveAuthorId);
-                fUserFirstName.set(syntheticUser, item.isAnonymous ? WallLayout.anonDisplayName(item) : item.authorName);
-                fUserUsername.set(syntheticUser, item.isAnonymous ? "" : item.authorUsername);
+                String synName = item.isAnonymous
+                        ? WallLayout.anonDisplayName(item)
+                        : ((item.authorName != null && !item.authorName.trim().isEmpty()) ? item.authorName.trim() : "User");
+                fUserFirstName.set(syntheticUser, synName);
+                fUserUsername.set(syntheticUser, item.isAnonymous ? "" : (item.authorUsername != null ? item.authorUsername : ""));
+                if (fUserDeleted != null) {
+                    try { fUserDeleted.setBoolean(syntheticUser, false); } catch (Throwable ignored) {}
+                }
                 users.put(Long.valueOf(effectiveAuthorId), syntheticUser);
             }
 
@@ -13859,6 +14813,11 @@ public class Main {
                     if (item.isAnonymous) {
                         mo.customName = WallLayout.anonDisplayName(item);
                         anonymousWallMessages.put(mo, Boolean.TRUE);
+                    } else if (needCustomSenderName) {
+                        String realName = (item.authorName != null && !item.authorName.trim().isEmpty())
+                                ? item.authorName.trim()
+                                : ((item.authorUsername != null && !item.authorUsername.isEmpty()) ? ("@" + item.authorUsername) : "User");
+                        mo.customName = realName;
                     }
                     wallMessages.put(mo, Boolean.TRUE);
                     hasWallMessages = true;
@@ -16349,6 +17308,198 @@ public class Main {
         });
     }
 
+    public static void setPhotosEnabled(final boolean enabled) {
+        final int account = UserConfig.selectedAccount;
+        final long selfId = getClientUserId(account);
+        if (selfId <= 0) return;
+        cachedPhotosEnabled = Boolean.valueOf(enabled);
+        final int lim = cachedPhotoLimit != null ? cachedPhotoLimit.intValue() : 0;
+        AndroidUtilities.runOnUIThread(new Runnable() {
+            @Override
+            public void run() {
+                for (WallLayout wl : openWalls) {
+                    if (wl != null && wl.account == account && wl.dialogId == selfId) {
+                        wl.applyPhotosPolicy(enabled, lim);
+                    }
+                }
+                for (WallLayout wl : snapshotLayouts()) {
+                    if (wl != null && wl.account == account && wl.dialogId == selfId) {
+                        wl.applyPhotosPolicy(enabled, lim);
+                    }
+                }
+            }
+        });
+        netPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("user_id", selfId);
+                    body.put("photos_enabled", enabled);
+                    httpRequest("POST", SERVER_URL + "/api/wall/settings", body.toString(), selfId);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    public static void openPhotoLimitDialog() {
+        AndroidUtilities.runOnUIThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    BaseFragment frag = LaunchActivity.getLastFragment();
+                    if (frag == null || frag.getParentActivity() == null) return;
+                    final Context ctx = frag.getParentActivity();
+                    final Theme.ResourcesProvider rp = frag.getResourceProvider();
+                    final boolean ru = isRu();
+                    final int account = UserConfig.selectedAccount;
+                    final long selfId = getClientUserId(account);
+                    final M3Palette pal = M3Palette.resolve(ctx);
+                    final int textColor = pal.onSurface;
+                    final int subColor = pal.onSurfaceVariant;
+
+                    final BottomSheet sheet = new BottomSheet(ctx, false, rp);
+                    LinearLayout col = new LinearLayout(ctx);
+                    col.setOrientation(LinearLayout.VERTICAL);
+                    col.setPadding(0, 0, 0, getM3NavBottom());
+                    styleM3BottomSheet(sheet, col, pal);
+
+                    View handle = createM3DragHandle(ctx, pal);
+                    LinearLayout.LayoutParams hLp = LayoutHelper.createLinear(32, 4);
+                    hLp.gravity = Gravity.CENTER_HORIZONTAL;
+                    hLp.topMargin = dp(10);
+                    hLp.bottomMargin = dp(4);
+                    col.addView(handle, hLp);
+
+                    TextView title = new TextView(ctx);
+                    title.setText(ru ? "Лимит фото на пользователя" : "Photo limit per user");
+                    title.setTextColor(textColor);
+                    title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
+                    title.setTypeface(AndroidUtilities.bold());
+                    col.addView(title, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 10, 22, 4));
+
+                    TextView sub = new TextView(ctx);
+                    sub.setText(ru
+                            ? "0 — без лимита. Ползунок (0–20) или вручную (0–1000):"
+                            : "0 = unlimited. Slider (0–20) or enter manually (0–1000):");
+                    sub.setTextColor(subColor);
+                    sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+                    col.addView(sub, LayoutHelper.createLinear(-1, -2, Gravity.LEFT | Gravity.TOP, 22, 0, 22, 12));
+
+                    final EditText et = new EditText(ctx);
+                    et.setInputType(InputType.TYPE_CLASS_NUMBER);
+                    int initialLim = cachedPhotoLimit != null ? cachedPhotoLimit.intValue() : 0;
+                    et.setText(String.valueOf(initialLim));
+                    et.setSelection(et.getText().length());
+                    et.setTextColor(textColor);
+                    et.setHintTextColor(subColor);
+                    et.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+                    et.setGravity(Gravity.CENTER_HORIZONTAL);
+                    et.setPadding(dp(14), dp(12), dp(14), dp(12));
+                    et.setBackground(createM3Shape(pal.surfaceContainerHigh, 12, 12, pal.outlineVariant));
+                    col.addView(et, LayoutHelper.createLinear(-1, -2, 22, 0, 22, 12));
+
+                    final android.widget.SeekBar sb = new android.widget.SeekBar(ctx);
+                    sb.setMax(20);
+                    sb.setProgress(Math.max(0, Math.min(20, initialLim)));
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        sb.setProgressTintList(ColorStateList.valueOf(pal.primary));
+                        sb.setThumbTintList(ColorStateList.valueOf(pal.primary));
+                    }
+                    sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                        @Override
+                        public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                            if (fromUser) {
+                                String s = String.valueOf(progress);
+                                et.setText(s);
+                                et.setSelection(s.length());
+                            }
+                        }
+                        @Override public void onStartTrackingTouch(android.widget.SeekBar seekBar) {}
+                        @Override public void onStopTrackingTouch(android.widget.SeekBar seekBar) {}
+                    });
+                    col.addView(sb, LayoutHelper.createLinear(-1, -2, 22, 4, 22, 16));
+
+                    TextView saveBtn = new TextView(ctx);
+                    saveBtn.setText(ru ? "Сохранить" : "Save");
+                    saveBtn.setTextColor(pal.onPrimary);
+                    saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                    saveBtn.setTypeface(AndroidUtilities.bold());
+                    saveBtn.setAllCaps(false);
+                    saveBtn.setGravity(Gravity.CENTER);
+                    saveBtn.setBackground(createM3Ripple(pal.primary, pal.rippleOnPrimary, 999, 999, 0));
+                    saveBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                            int val = 0;
+                            try { val = Integer.parseInt(et.getText().toString().trim()); } catch (Throwable ignored) {}
+                            final int finalVal = Math.max(0, Math.min(1000, val));
+                            cachedPhotoLimit = Integer.valueOf(finalVal);
+                            sheet.dismiss();
+                            final boolean pe = cachedPhotosEnabled != null ? cachedPhotosEnabled.booleanValue() : true;
+                            for (WallLayout wl : openWalls) {
+                                if (wl != null && wl.account == account && wl.dialogId == selfId) {
+                                    wl.applyPhotosPolicy(pe, finalVal);
+                                }
+                            }
+                            for (WallLayout wl : snapshotLayouts()) {
+                                if (wl != null && wl.account == account && wl.dialogId == selfId) {
+                                    wl.applyPhotosPolicy(pe, finalVal);
+                                }
+                            }
+                            if (selfId > 0) {
+                                netPool.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            JSONObject body = new JSONObject();
+                                            body.put("user_id", selfId);
+                                            body.put("photo_limit_per_user", finalVal);
+                                            httpRequest("POST", SERVER_URL + "/api/wall/settings", body.toString(), selfId);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    col.addView(saveBtn, LayoutHelper.createLinear(-1, 48, 16, 0, 16, 16));
+
+                    if (selfId > 0) {
+                        netPool.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    String raw = httpRequest("GET", SERVER_URL + "/api/wall/settings?user_id=" + selfId, null, selfId);
+                                    JSONObject res = new JSONObject(raw);
+                                    if (res.optBoolean("ok", false)) {
+                                        final int pl = Math.max(0, Math.min(1000, res.optInt("photo_limit_per_user", 0)));
+                                        cachedPhotoLimit = Integer.valueOf(pl);
+                                        if (res.has("photos_enabled")) {
+                                            cachedPhotosEnabled = Boolean.valueOf(res.optBoolean("photos_enabled", true));
+                                        }
+                                        AndroidUtilities.runOnUIThread(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                String s = String.valueOf(pl);
+                                                et.setText(s);
+                                                et.setSelection(s.length());
+                                                sb.setProgress(Math.max(0, Math.min(20, pl)));
+                                            }
+                                        });
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                        });
+                    }
+                    sheet.setCustomView(col);
+                    sheet.show();
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
     public static String fetchSettingsJson() {
         if (!isRulesAccepted()) return "";
         final int account = UserConfig.selectedAccount;
@@ -16373,6 +17524,12 @@ public class Main {
                         }
                         if (res.has("allow_anonymous")) {
                             cachedAllowAnonymous = Boolean.valueOf(res.optBoolean("allow_anonymous", true));
+                        }
+                        if (res.has("photos_enabled")) {
+                            cachedPhotosEnabled = Boolean.valueOf(res.optBoolean("photos_enabled", true));
+                        }
+                        if (res.has("photo_limit_per_user")) {
+                            cachedPhotoLimit = Integer.valueOf(Math.max(0, Math.min(1000, res.optInt("photo_limit_per_user", 0))));
                         }
                     }
                 } catch (Throwable ignored) {
